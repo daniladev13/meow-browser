@@ -1,0 +1,800 @@
+//! HTML → computed styles → retained tree of flow boxes.
+use super::*;
+use crate::{
+    adblock,
+    css::Sheet,
+    html::{self, Element, Node},
+    net,
+};
+
+fn svg_number(el:&Element,name:&str,default:f32)->f32{
+    el.attr(name).and_then(|v|v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
+        .filter(|v|v.is_finite()).map(|v|v.clamp(-8192.,8192.)).unwrap_or(default)
+}
+fn svg_color(el:&Element,name:&str,inherited:Option<egui::Color32>)->Option<egui::Color32>{
+    match el.attr(name) {
+        Some(v) if v.eq_ignore_ascii_case("none")=>None,
+        Some(v)=>crate::css::color(&v.to_ascii_lowercase()),
+        None=>inherited,
+    }
+}
+fn svg_convex(points:&[[f32;2]])->bool{
+    let mut sign=0i8;
+    for i in 0..points.len(){
+        let a=points[i];let b=points[(i+1)%points.len()];let c=points[(i+2)%points.len()];
+        let cross=(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
+        if cross.abs()<0.001{continue}
+        let next=if cross>0.{1}else{-1};
+        if sign!=0&&sign!=next{return false}
+        sign=next;
+    }
+    sign!=0
+}
+fn parse_svg(root:&Element)->SvgImage{
+    let view_box=root.attr("viewbox").and_then(|v|{
+        let nums:Vec<f32>=v.split(|c:char|c.is_ascii_whitespace()||c==',').filter(|v|!v.is_empty())
+            .filter_map(|v|v.parse::<f32>().ok()).take(4).collect();
+        (nums.len()==4&&nums.iter().all(|v|v.is_finite())&&nums[2]>0.&&nums[3]>0.)
+            .then(||[nums[0],nums[1],nums[2].clamp(1.,8192.),nums[3].clamp(1.,8192.)])
+    }).unwrap_or([0.,0.,svg_number(root,"width",300.).clamp(1.,4096.),svg_number(root,"height",150.).clamp(1.,4096.)]);
+    let width=svg_number(root,"width",view_box[2]).clamp(1.,4096.);
+    let height=svg_number(root,"height",view_box[3]).clamp(1.,4096.);
+    let mut shapes=Vec::new();
+    fn walk(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,shapes:&mut Vec<SvgShape>,depth:u8){
+        if depth>16||shapes.len()>=512||matches!(el.tag.as_str(),"script"|"foreignobject"|"use"|"image"|"text"|"style") {return}
+        let fill=svg_color(el,"fill",fill);
+        let stroke=svg_color(el,"stroke",stroke);
+        let stroke_width=svg_number(el,"stroke-width",1.).clamp(0.,32.);
+        let n=|name,default|svg_number(el,name,default);
+        match el.tag.as_str(){
+            "rect"=>{let w=n("width",0.);let h=n("height",0.);if w>0.&&h>0.{shapes.push(SvgShape::Rect{x:n("x",0.),y:n("y",0.),width:w,height:h,fill,stroke,stroke_width});}}
+            "circle"=>{let r=n("r",0.);if r>0.{shapes.push(SvgShape::Circle{x:n("cx",0.),y:n("cy",0.),radius:r,fill,stroke,stroke_width});}}
+            "line"=>if let Some(c)=stroke{shapes.push(SvgShape::Line{x1:n("x1",0.),y1:n("y1",0.),x2:n("x2",0.),y2:n("y2",0.),stroke:c,stroke_width});},
+            "polygon"|"polyline"=>{
+                if let Some(raw)=el.attr("points"){
+                    let points:Vec<[f32;2]>=raw.split(|c:char|c.is_ascii_whitespace()||c==',').filter(|v|!v.is_empty())
+                        .filter_map(|v|v.parse::<f32>().ok()).take(512).collect::<Vec<_>>().chunks_exact(2)
+                        .map(|pair|[pair[0].clamp(-8192.,8192.),pair[1].clamp(-8192.,8192.)]).collect();
+                    let closed=el.tag=="polygon";
+                    if points.len()>=(if closed{3}else{2})&&(!closed||svg_convex(&points)){
+                        shapes.push(SvgShape::Polygon{points,fill:if closed{fill}else{None},stroke,stroke_width,closed});
+                    }
+                }
+            }
+            "svg"|"g"=>{},
+            _=>return,
+        }
+        for node in &el.children {if let Node::Element(child)=node{walk(child,fill,stroke,shapes,depth+1)}}
+    }
+    walk(root,crate::css::color("black"),None,&mut shapes,0);
+    SvgImage{width,height,view_box,shapes}
+}
+
+struct Builder {
+    base: String,
+    sheet: Sheet,
+    page: Page,
+    blocks: Vec<Block>,
+    line: Block,
+    list: Vec<Option<i64>>,
+    run_count: usize,
+}
+impl Builder {
+    fn flush(&mut self) {
+        let mut line = std::mem::take(&mut self.line);
+        if line.runs.is_empty() {
+            if let Some(a) = line.anchor.take() {
+                self.line.anchor = Some(a)
+            }
+            return;
+        }
+        self.page.text.push('\n');
+        self.blocks.push(line);
+    }
+    fn push(&mut self, t: &str, st: &Style) {
+        if self.run_count >= 50_000 {
+            return;
+        }
+        let mut text = String::new();
+        if st.pre {
+            text.push_str(t)
+        } else {
+            let mut space = self
+                .line
+                .runs
+                .last()
+                .is_none_or(|r| r.text.ends_with([' ', '\n']));
+            for c in t.chars() {
+                if c.is_ascii_whitespace() {
+                    if !space {
+                        text.push(' ')
+                    }
+                    space = true
+                } else {
+                    text.push(c);
+                    space = false
+                }
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        self.run_count += 1;
+        self.page.text.push_str(&text);
+        self.line.runs.push(Run {
+            text,
+            style: st.clone(),
+        });
+    }
+    fn walk<'a>(&mut self, el: &'a Element, parent: &Style, path: &mut Vec<&'a Element>) {
+        let tag = el.tag.as_str();
+        if el.attr("hidden").is_some()
+            || matches!(
+                tag,
+                "head"
+                    | "meta"
+                    | "script"
+                    | "style"
+                    | "title"
+                    | "link"
+                    | "base"
+                    | "template"
+                    | "iframe"
+                    | "object"
+                    | "audio"
+                    | "video"
+                    | "embed" | "noembed" | "noframes"
+            )
+            || adblock::is_ad_element(el.attr("id"), el.attr("class"))
+        {
+            return;
+        }
+        let mut st = parent.child();
+        let block = matches!(
+            tag,
+            "html"
+                | "body"
+                | "main"
+                | "article"
+                | "section"
+                | "nav"
+                | "address"
+                | "header"
+                | "footer"
+                | "aside"
+                | "div"
+                | "p"
+                | "ul"
+                | "ol"
+                | "li"
+                | "pre"
+                | "blockquote"
+                | "figure"
+                | "figcaption"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "table"
+                | "tr"
+                | "thead" | "tbody" | "tfoot" | "caption" | "fieldset" | "legend" | "menu" | "search"
+                | "details"
+                | "summary"
+                | "form"
+                | "hr"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        );
+        match tag {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                st.size = Some([31., 25., 21., 18., 16., 14.][(tag.as_bytes()[1] - b'1') as usize]);
+                st.bold = true;
+                st.margin = 7.
+            }
+            "strong" | "b" | "th" => st.bold = true,
+            "i" | "em" | "cite" => st.italic = true,
+            "u" | "ins" => st.underline = true,
+            "s" | "del" => st.strike = true,
+            "small" => st.size = Some(12.),
+            "code" | "kbd" | "samp" => st.mono = true,
+            "pre" => {
+                st.pre = true;
+                st.mono = true;
+                st.size = Some(14.);
+                st.padding = 10.;
+                st.bg = crate::css::color("#eef1f5");
+                st.radius = 6.
+            }
+            "blockquote" => {
+                st.padding = 12.;
+                st.italic = true;
+                st.bg = crate::css::color("#f2f6fb")
+            }
+            "tr" => st.columns = 12,
+            "mark" => st.bg = crate::css::color("#ffec99"),
+            "a" => {
+                st.link = el
+                    .attr("href")
+                    .and_then(|v| net::resolve(&self.base, v))
+                    .map(Into::into);
+                if st.link.is_some() {
+                    st.underline = true;
+                    st.fg = crate::css::color("#175dc2")
+                }
+            }
+            "img" => {
+                st.width = el
+                    .attr("width")
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .map(f32::from)
+            }
+            _ => {}
+        }
+        self.sheet.apply(el, path, &mut st);
+        let body_has_width_constraints = st.box_model.width.is_some()
+            || st.box_model.min_width.is_some()
+            || st.box_model.max_width.is_some()
+            || st.box_model.auto_margin[1]
+            || st.box_model.auto_margin[3]
+            || st.box_model.margin.iter().flatten().any(|v| v.px != 0. || v.fraction != 0.);
+        if tag == "body" && body_has_width_constraints {
+            // This browser mode deliberately overrides author body sizing.
+            st.width = None;
+            st.box_model.width = None;
+            st.box_model.min_width = None;
+            st.box_model.max_width = None;
+            st.box_model.margin = [Some(crate::css::Length::default()); 4];
+            st.box_model.auto_margin = [false; 4];
+            st.margin = 0.;
+        }
+        if st.hidden {
+            return;
+        }
+        if tag=="svg" {
+            self.flush();
+            self.blocks.push(Block{kind:Kind::Svg(parse_svg(el)),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
+            return;
+        }
+        let positioned = st.position != crate::css::Position::Static;
+        let flow = parent.columns > 0 || positioned || st.block.unwrap_or(block);
+        if flow || el.attr("id").is_some() {
+            if flow {
+                self.flush()
+            }
+            if let Some(a) = el.attr("id") {
+                self.line.anchor = Some(a.to_owned())
+            }
+        }
+        match tag {
+            "button"
+                if let Some(id) = el
+                    .attr("data-meow-event")
+                    .and_then(|n| n.parse::<u32>().ok()) =>
+            {
+                self.flush();
+                self.blocks.push(Block {
+                    kind: Kind::Button {
+                        id,
+                        label: el.text(),
+                        disabled: el.attr("disabled").is_some(),
+                    },
+                    style: st,
+                    anchor: self.line.anchor.take(),
+                    ..Default::default()
+                });
+                return;
+            }
+            "hr" => {
+                self.blocks.push(Block {
+                    kind: Kind::Rule,
+                    ..Default::default()
+                });
+                return;
+            }
+            "br" => {
+                let mut s = st;
+                s.pre = true;
+                self.push("\n", &s);
+                return;
+            }
+            "img" => {
+                let alt = el.attr("alt").unwrap_or("").to_string();
+                if let Some(src) = el.attr("src").and_then(|u| net::resolve(&self.base, u)) {
+                    self.flush();
+                    if self.page.images.len() < 18 && !self.page.images.contains(&src) {
+                        self.page.images.push(src.clone())
+                    }
+                    self.blocks.push(Block {
+                        kind: Kind::Image { src, alt },
+                        style: st,
+                        anchor: self.line.anchor.take(),
+                        ..Default::default()
+                    });
+                } else {
+                    self.push(&alt, &st)
+                }
+                return;
+            }
+            "tr" => {
+                if !self.blocks.is_empty() {
+                    self.blocks.push(Block {
+                        kind: Kind::Rule,
+                        ..Default::default()
+                    })
+                }
+            }
+            "td" | "th" if parent.columns == 0 && !self.line.runs.is_empty() => {
+                self.push(" │ ", &st)
+            }
+            "ol" => self.list.push(Some(
+                el.attr("start").and_then(|s| s.parse().ok()).unwrap_or(1),
+            )),
+            "ul" => self.list.push(None),
+            "li" => {
+                let prefix = if let Some(Some(n)) = self.list.last_mut() {
+                    let label = format!("{n}. ");
+                    *n = n.saturating_add(1);
+                    label
+                } else {
+                    "• ".to_string()
+                };
+                self.push(&prefix, &st)
+            }
+            "form" => {
+                if let Some(kind) = form(el, &self.base, &self.page.url) {
+                    self.blocks.push(Block {
+                        kind,
+                        style: st,
+                        anchor: self.line.anchor.take(),
+                        ..Default::default()
+                    });
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let group = path.len() < 18
+            && flow
+            && (parent.columns > 0
+                || st.columns > 0
+                || st.bg.is_some()
+                || st.width.is_some()
+                || st.margin > 0.
+                || st.padding > 0. || st.box_model.has_geometry()
+                || st.display != crate::css::DisplayMode::Flow
+                || st.border_width.iter().any(|w|*w>0.)
+                || st.overflow != crate::css::Overflow::Visible
+                || positioned);
+        let start = self.blocks.len();
+        let anchor = if group { self.line.anchor.take() } else { None };
+        path.push(el);
+        for c in &el.children {
+            match c {
+                Node::Text(t) => self.push(t, &st),
+                Node::Element(e) => self.walk(e, &st, path),
+            }
+        }
+        path.pop();
+        if matches!(tag, "ul" | "ol") {
+            self.list.pop();
+        }
+        if flow {
+            self.flush()
+        }
+        if group && (self.blocks.len() > start || st.box_model.height.is_some() || st.box_model.min_height.is_some() || st.bg.is_some() || positioned) {
+            let children = self.blocks.split_off(start);
+            self.blocks.push(Block {
+                kind: Kind::Group(children),
+                style: st,
+                anchor,
+                ..Default::default()
+            });
+        }
+    }
+}
+fn form(el: &Element, base: &str, url: &str) -> Option<Kind> {
+    if !el
+        .attr("method")
+        .unwrap_or("get")
+        .eq_ignore_ascii_case("get")
+    {
+        return None;
+    }
+    let action = net::resolve(
+        base,
+        el.attr("action").filter(|v| !v.is_empty()).unwrap_or(url),
+    )?;
+    let mut fields = vec![];
+    let mut submit = "Отправить".to_owned();
+    let mut unsupported = false;
+    el.visit(&mut |e| {
+        if e.attr("disabled").is_some() {
+            return;
+        }
+        match e.tag.as_str() {
+            "button" => {
+                let label = e.text();
+                if !label.trim().is_empty() {
+                    submit = label
+                }
+            }
+            "input" => {
+                let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+                if ty == "submit" {
+                    submit = e.attr("value").unwrap_or("Отправить").to_owned();
+                    return;
+                }
+                if !matches!(
+                    ty.as_str(),
+                    "text" | "email" | "search" | "url" | "hidden" | "number"
+                ) {
+                    unsupported = true;
+                    return;
+                }
+                if let Some(key) = e.attr("name") {
+                    fields.push(Field {
+                        key: key.into(),
+                        hint: e
+                            .attr("placeholder")
+                            .or_else(|| e.attr("aria-label"))
+                            .unwrap_or(key)
+                            .into(),
+                        value: e.attr("value").unwrap_or("").into(),
+                        hidden: ty == "hidden",
+                        required: e.attr("required").is_some(),
+                    })
+                }
+            }
+            "textarea" => {
+                if let Some(key) = e.attr("name") {
+                    fields.push(Field {
+                        key: key.into(),
+                        hint: e
+                            .attr("placeholder")
+                            .or_else(|| e.attr("aria-label"))
+                            .unwrap_or(key)
+                            .into(),
+                        value: e.text(),
+                        hidden: false,
+                        required: e.attr("required").is_some(),
+                    })
+                }
+            }
+            "select" => unsupported = true,
+            _ => {}
+        }
+    });
+    if unsupported || !fields.iter().any(|v| !v.hidden) {
+        return None;
+    }
+    Some(Kind::Form {
+        action,
+        fields,
+        submit,
+    })
+}
+/// Retain DOM and bounded, already-loaded CSS to recascade without network on resize.
+#[derive(Debug)]
+pub struct StyleInput {
+    doc: Element,
+    base: String,
+    sheets: Vec<(String,String)>,
+}
+pub fn build_page(url:&str,source:&str)->Page{with_resources(url,source,|_|None)}
+pub fn with_resources(url:&str,source:&str,fetch:impl FnMut(&str)->Option<String>)->Page{
+    collect(url,html::parse(source),fetch)
+}
+pub fn from_dom(url:&str,doc:&Element,fetch:impl FnMut(&str)->Option<String>)->Page{
+    collect(url,doc.clone(),fetch)
+}
+fn collect(url:&str,doc:Element,mut fetch:impl FnMut(&str)->Option<String>)->Page{
+    let mut base=None;
+    doc.visit_active(&mut |e|{if e.tag=="base"&&base.is_none(){base=e.attr("href").and_then(|v|net::resolve(url,v))}});
+    let base=base.unwrap_or_else(||url.into());
+    let mut sheets=Vec::new();let mut count=0;let mut bytes=0;
+    doc.visit_active(&mut |e|{
+        if sheets.len()>=64||bytes>=2*1024*1024{return}
+        let media=e.attr("media").unwrap_or("").to_owned();
+        let value=if e.tag=="style"{Some(e.text())}
+        else if e.tag=="link"&&count<4&&e.attr("rel").is_some_and(|v|v.split_ascii_whitespace().any(|r|r.eq_ignore_ascii_case("stylesheet"))){
+            if let Some(h)=e.attr("href").and_then(|v|net::resolve(&base,v)){count+=1;fetch(&h)}else{None}
+        }else{None};
+        if let Some(css)=value{if css.len()<=2*1024*1024-bytes{bytes+=css.len();sheets.push((media,css));}}
+    });
+    let input=std::sync::Arc::new(StyleInput{doc,base,sheets});
+    build_input(url,input,crate::css::Viewport::default())
+}
+fn build_input(url:&str,input:std::sync::Arc<StyleInput>,viewport:crate::css::Viewport)->Page{
+    let mut sheet=Sheet::for_viewport(viewport);
+    for (media,css) in &input.sheets{
+        if crate::css::geometry::media_matches(media,viewport){sheet.add(css)}
+    }
+    let title=html::find_text(&input.doc,"title").filter(|s|!s.is_empty()).unwrap_or_else(||url.into());
+    let page=Page{url:url.into(),title,rules:sheet.len(),viewport,..Default::default()};
+    let mut b=Builder{base:input.base.clone(),sheet,page,blocks:vec![],line:Block::default(),list:vec![],run_count:0};
+    b.walk(&input.doc,&Style::default(),&mut vec![]);b.flush();
+    b.page.blocks=b.blocks;
+    // A bounded union lets initially hidden responsive images become visible
+    // without any new network request on the UI thread.
+    fn images(el:&Element,base:&str,urls:&mut Vec<String>){
+        if urls.len()>=18||matches!(el.tag.as_str(),"template"|"head"|"script"|"iframe"|"object"|"svg")
+            ||adblock::is_ad_element(el.attr("id"),el.attr("class")) {return}
+        if el.tag=="img"&&!el.attrs.contains_key("hidden")
+            && let Some(u)=el.attr("src").and_then(|v|net::resolve(base,v))
+            && !urls.contains(&u){urls.push(u)}
+        for n in &el.children{if let Node::Element(e)=n{images(e,base,urls)}}
+    }
+    images(&input.doc,&input.base,&mut b.page.images);
+    b.page.style_input=Some(input);b.page
+}
+/// Recascade retained styles and DOM; preserve the trusted worker's state/source.
+pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
+    if page.viewport==viewport{return}
+    if let Some(input)=page.style_input.clone(){
+        let mut new=build_input(&page.url,input,viewport);
+        new.source=page.source.take();new.scripts_blocked=page.scripts_blocked;
+        // Preserve typed form values when their matching fields survive reflow.
+        fn visit(blocks:&mut [Block],f:&mut impl FnMut(&mut Kind)){
+            for b in blocks{if let Kind::Group(kids)=&mut b.kind{visit(kids,f)}else{f(&mut b.kind)}}
+        }
+        let mut values=std::collections::HashMap::new();
+        visit(&mut page.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&values.len()<256{values.insert((action.clone(),f.key.clone()),f.value.clone());}}}});
+        visit(&mut new.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&let Some(v)=values.get(&(action.clone(),f.key.clone())){f.value=v.clone()}}}});
+        *page=new;
+    } else{page.viewport=viewport;}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_blocks_and_links() {
+        let p = build_page(
+            "https://example.com/dir/",
+            "<title>T</title><h1>Hi</h1><p>see <a href='/x'>link</a> now</p><script>evil()</script><div class='ad'>BUY</div>",
+        );
+        assert_eq!(p.title, "T");
+        assert_eq!(p.blocks.len(), 2);
+        assert_eq!(
+            p.blocks[1].runs[1].style.link.as_deref(),
+            Some("https://example.com/x")
+        );
+        assert!(!format!("{:?}", p.blocks).contains("BUY"));
+    }
+}
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn cascade_and_inheritance() {
+        let p = build_page(
+            "https://example.org/",
+            "<style>section {font-size:20px} section > p em {color:#abc!important} em{color:red} #x{font-weight:600} p > i{display:none}</style><section><p><em id=x style='color:blue;font-size:150%'>YES</em><i>NO</i></p></section>",
+        );
+        assert_eq!(p.text.trim(), "YES");
+        let s = &p.blocks[0].runs[0].style;
+        assert_eq!(s.fg, crate::css::color("#aabbcc"));
+        assert_eq!(s.size, Some(30.));
+        assert!(s.bold)
+    }
+    #[test]
+    fn base_and_form_policy() {
+        let p = build_page(
+            "https://example.org/",
+            "<base href='/a/'><form action='q'><input name=x required></form><form method=post><input name=b></form><form><input type=password name=p></form><img width=32 src='a.png'>",
+        );
+        assert!(
+            matches!(&p.blocks[0].kind,Kind::Form{action,fields,..} if action=="https://example.org/a/q"&&fields[0].required)
+        );
+        assert_eq!(p.blocks.len(), 2);
+        assert_eq!(p.blocks[1].style.width, Some(32.));
+        assert_eq!(p.images, ["https://example.org/a/a.png"])
+    }
+    #[test]
+    fn body_width_fills_viewport_despite_author_max_width() {
+        let mut page = build_page(
+            "https://example.org/",
+            r#"<style>body{width:760px;max-width:760px;margin:48px auto}</style>
+               <body id="pageBody"><main>Content</main></body>"#,
+        );
+        fn body(blocks: &[Block]) -> Option<&Style> {
+            for block in blocks {
+                if block.anchor.as_deref() == Some("pageBody") {
+                    return Some(&block.style);
+                }
+                if let Kind::Group(children) = &block.kind {
+                    if let Some(style) = body(children) {
+                        return Some(style);
+                    }
+                }
+            }
+            None
+        }
+        let style = body(&page.blocks).expect("body block");
+        assert_eq!(style.box_model.width, None);
+        assert_eq!(style.box_model.max_width, None);
+        assert_eq!(style.box_model.margin, [Some(crate::css::Length::default()); 4]);
+        assert_eq!(crate::css::geometry::box_metrics(style, 1280.).content_width, 1280.);
+
+        reflow(&mut page, crate::css::Viewport::new(640., 800.));
+        assert_eq!(crate::css::geometry::box_metrics(body(&page.blocks).unwrap(), 640.).content_width, 640.);
+    }
+
+    #[test]
+    fn get_form_accepts_textarea_search_fields() {
+        let page = build_page(
+            "https://example.org/",
+            r#"<form action="/search"><textarea name="q" placeholder="Search">cats</textarea>
+               <button type="submit">Search</button></form>"#,
+        );
+        assert!(matches!(
+            &page.blocks[0].kind,
+            Kind::Form { fields, .. } if fields.len() == 1 && fields[0].key == "q" && fields[0].value == "cats"
+        ));
+    }
+
+    #[test]
+    fn malformed_html_is_bounded() {
+        for s in [
+            "<style a='",
+            "<script src='",
+            "<h1><em>подзаголовок",
+            "<p class='x' class='y'>ok",
+        ] {
+            let _ = build_page("https://example.org/", s);
+        }
+        let d = html::parse(&"<div>".repeat(4000));
+        let mut count = 0;
+        d.visit(&mut |_| count += 1);
+        assert!(count == 97);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_09_document_and_styles() {
+    use crate::html::{Node,parse};
+    let input=r#"<title>Meow &CounterClockwiseContourIntegral;</title><style>
+        :root { --Accent: #2468ac; } body{font-size:20px}
+        [data-kind="news item"] > a[href^="/"] { color:var(--Accent);font-weight:700 }
+        [hidden] {display:none}
+        </style><main><p data-kind="news item"><a href=/news>NEWS &amp test</a><section>Next</section>
+        <table><tr><td>one<td>two<tr><td>three</table><template><style>main{display:none}</style></template>
+        <div hidden>secret</div><textarea>&lt;tag&gt;</textarea>"#;
+    let doc=parse(input);
+    let Node::Element(root)=&doc.children[0] else{panic!("documentElement")};
+    assert_eq!(root.tag,"html");
+    let Node::Element(head)=&root.children[0] else{panic!("head")};
+    assert_eq!(head.tag,"head");
+    let Node::Element(body)=&root.children[1] else{panic!("body")};
+    assert_eq!(body.tag,"body");
+    let mut cells=0;let mut tables=0;let mut paragraphs=0;
+    doc.visit(&mut|e|{if e.tag=="tbody"{tables+=1}if e.tag=="td"{cells+=1}if e.tag=="p"{paragraphs+=1;assert!(!e.children.iter().any(|n|matches!(n,Node::Element(x) if x.tag=="section"))) }});
+    assert_eq!((tables,cells,paragraphs),(1,3,1));
+    assert_eq!(crate::html::find_text(&doc,"title").as_deref(),Some("Meow ∳"));
+    let p=from_dom("https://example.org/",&doc,|_|None);
+    assert!(p.text.contains("NEWS & test")&&p.text.contains("three")&&!p.text.contains("secret"));
+    fn styled(b:&Block)->bool{
+        b.runs.iter().any(|r|r.text.contains("NEWS")&&r.style.bold&&r.style.size==Some(20.)&&r.style.fg==crate::css::color("#2468ac"))
+            ||matches!(&b.kind,Kind::Group(children) if children.iter().any(styled))
+    }
+    assert!(p.blocks.iter().any(styled));
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_010_responsive_geometry() {
+    use crate::css::{Viewport,geometry::box_metrics};
+    let mut requests=0;
+    let mut p=with_resources("https://example.org/",r#"<html style="font-size:20px"><head>
+    <link rel="stylesheet" href="/site.css" media="screen">
+    <style>@media (max-width: 600px) { .wide{display:none} .card{width:calc(100% - 20px);padding:1rem 2vw;max-width:none} }
+    @media (min-width:601px) { .narrow{display:none} }
+    </style></head><body><div class="card">CARD</div><p class="wide">DESKTOP</p><p class="narrow">PHONE</p></body></html>"#,
+    |_|{requests+=1;Some(".card{box-sizing:border-box;width:80%;max-width:640px;margin:10px auto;padding:8px 16px;height:10vh;background:#abc}".into())});
+    fn card(blocks:&[Block])->Option<&Style>{
+        for b in blocks{
+            if b.style.bg==crate::css::color("#abc"){return Some(&b.style)}
+            if let Kind::Group(kids)=&b.kind{if let Some(s)=card(kids){return Some(s)}}
+        }None
+    }
+    assert!(p.text.contains("DESKTOP")&&!p.text.contains("PHONE"));
+    let m=box_metrics(card(&p.blocks).unwrap(),1000.);
+    assert_eq!(m.content_width,608.);assert_eq!(m.margin,[10.,180.,10.,180.]);assert_eq!(m.padding,[8.,16.,8.,16.]);
+    reflow(&mut p,Viewport::new(400.,800.));
+    assert!(p.text.contains("PHONE")&&!p.text.contains("DESKTOP"));
+    let m=box_metrics(card(&p.blocks).unwrap(),400.);
+    assert_eq!(m.content_width,364.);assert_eq!(m.padding,[20.,8.,20.,8.]);assert_eq!(m.min_height,40.);
+    assert_eq!(requests,1);
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_012_positioning_styles() {
+    use crate::css::{Length, Position};
+    let page = build_page(
+        "https://example.org/",
+        r#"<style>
+            .stage{position:relative;width:400px;height:200px}
+            .overlay{position:absolute;top:12px;left:10%;width:80px;height:32px;z-index:4}
+            .fixed{position:fixed;right:1rem;bottom:2vh}
+        </style>
+        <div class="stage"><span class="overlay" style="left:24px;z-index:7">Overlay</span></div>
+        <div class="fixed">Fixed</div>"#,
+    );
+    fn groups(blocks: &[Block], found: &mut Vec<Style>) {
+        for block in blocks {
+            if let Kind::Group(children) = &block.kind {
+                found.push(block.style.clone());
+                groups(children, found);
+            }
+        }
+    }
+    let mut styles = Vec::new();
+    groups(&page.blocks, &mut styles);
+    let stage = styles.iter().find(|style| style.position == Position::Relative).unwrap();
+    assert_eq!(stage.box_model.width, Some(Length { px: 400., fraction: 0. }));
+    let overlay = styles.iter().find(|style| style.position == Position::Absolute).unwrap();
+    assert_eq!(overlay.inset[0], Some(Length { px: 12., fraction: 0. }));
+    assert_eq!(overlay.inset[3], Some(Length { px: 24., fraction: 0. }));
+    assert_eq!(overlay.z_index, Some(7));
+    let fixed = styles.iter().find(|style| style.position == Position::Fixed).unwrap();
+    assert_eq!(fixed.inset[1], Some(Length { px: 16., fraction: 0. }));
+    assert_eq!(fixed.inset[2], Some(Length { px: page.viewport.height * 0.02, fraction: 0. }));
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_011_layout_svg_and_typography() {
+    use crate::css::{DisplayMode,Overflow,geometry::box_metrics};
+    let page=build_page("https://example.org/",r##"
+        <style>
+        .flex{display:flex;flex-wrap:wrap;gap:12px;box-sizing:border-box;width:300px;height:120px;padding:4px;border:2px solid red;border-right-width:3px;overflow:hidden}
+        .item{flex:1 1 80px;flex-grow:3;font-family:Consolas}
+        .grid{display:grid;grid-template-columns:repeat(2,1fr 2fr);gap:8px}
+        </style>
+        <div class="flex"><div class="item">One</div><div class="item">Two</div></div>
+        <div class="grid"><div>A</div><div>B</div><div>C</div></div>
+        <svg width="100" height="50" viewBox="0 0 100 50">
+          <rect x="2" y="3" width="30" height="20" fill="#f00"/>
+          <script><circle cx="50" cy="25" r="20"/></script>
+          <circle cx="70" cy="25" r="10" fill="blue"/>
+        </svg>
+    "##);
+    fn groups(blocks:&[Block],out:&mut Vec<Style>,svg:&mut Vec<SvgImage>){
+        for b in blocks {
+            if let Kind::Group(kids)=&b.kind {out.push(b.style.clone());groups(kids,out,svg);}
+            if let Kind::Svg(image)=&b.kind {svg.push(image.clone());}
+        }
+    }
+    fn has_monospace(blocks:&[Block])->bool {
+        blocks.iter().any(|b|b.runs.iter().any(|r|r.text.contains("One")&&r.style.mono)
+            ||matches!(&b.kind,Kind::Group(kids) if has_monospace(kids)))
+    }
+    fn item_style(blocks:&[Block])->Option<&Style>{
+        for b in blocks{
+            if let Some(run)=b.runs.iter().find(|r|r.text.contains("One")){return Some(&run.style);}
+            if let Kind::Group(kids)=&b.kind{if let Some(style)=item_style(kids){return Some(style);}}
+        }
+        None
+    }
+    let(mut styles,mut svgs)=(Vec::new(),Vec::new());
+    groups(&page.blocks,&mut styles,&mut svgs);
+    let flex=styles.iter().find(|s|s.display==DisplayMode::Flex).expect("flex container");
+    assert_eq!(flex.overflow,Overflow::Hidden);
+    assert_eq!(flex.border_width,[2.,3.,2.,2.]);
+    assert_eq!(box_metrics(flex,800.).content_width,287.);
+    assert_eq!(box_metrics(flex,800.).fixed_height,Some(108.));
+    let grid=styles.iter().find(|s|s.display==DisplayMode::Grid).expect("grid container");
+    assert_eq!(grid.grid_columns.len(),4);
+    assert_eq!(grid.gap,8.);
+    assert!(has_monospace(&page.blocks));
+    assert_eq!(item_style(&page.blocks).unwrap().flex_grow,3.);
+    assert_eq!(svgs.len(),1);
+    assert_eq!(svgs[0].shapes.len(),2);
+    assert_eq!(svgs[0].width,100.);
+    assert!(matches!(svgs[0].shapes[0],SvgShape::Rect{..}));
+}

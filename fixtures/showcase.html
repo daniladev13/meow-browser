@@ -1,0 +1,21 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Meow · Движок</title>
+<style>
+body{color:#202531;font-size:16px}main{max-width:880px;padding:18px}
+header{background:#eaf2ff;padding:22px;border-radius:16px}
+h1{color:#12336d;font-size:34px} h2{color:#284f91}
+header > p .label{color:#a64500;font-weight:bold}
+.note{background:#fff4d8;padding:14px;border-radius:10px}
+#skip{display:none}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.steps div{background:#eff4fc;padding:14px;border-radius:9px}
+</style></head>
+<body><main><header><h1>MeowBrowser 0.7.0</h1><p><span class="label">Rust</span> · Эта страница построена вашим HTML-парсером и CSS-движком.</p></header>
+<div id="skip">hidden</div>
+<div class="steps"><div><b>01 · HTML</b><br>Дерево документа</div><div><b>02 · CSS</b><br>Стиль элементов</div><div><b>03 · Layout</b><br>Размеры и позиции</div></div><h2>Проверьте движок</h2>
+<ol start="1"><li>Откройте <a href="https://example.org/">Example Domain</a> с Ctrl, чтобы оставить эту страницу открытой.</li>
+<li>Нажмите Ctrl+F и найдите слово «движок».</li>
+<li>Введите запрос в форму ниже. Поиск откроется в DuckDuckGo.</li></ol>
+<form action="https://html.duckduckgo.com/html/" method="get"><input type="search" name="q" placeholder="Запрос" required><button>Найти</button></form>
+<p class="note">Демо JavaScript доступно на meow://js. На внешних сайтах скрипты отключены. Страницы, которым он необходим, могут быть пустыми. Стили и картинки загружаются с источника документа.</p>
+<h2>Українська · Русский · English</h2>
+<p>Рушій читає <b>текст</b>, <em>посилання</em>, <mark>виділення</mark> та HTML-сутності &amp; &#9733;.</p>
+<pre>HTML → DOM → CSS → Layout → Paint</pre></main></body></html>

@@ -1,0 +1,22 @@
+'use strict'
+const fs=require('node:fs'),path=require('node:path')
+const root=__dirname
+const supplied=process.argv[2]
+if(!supplied&&(process.platform!=='win32'||process.arch!=='x64'))throw Error('Use Windows x64 or provide a verified, extracted Electron Windows x64 distribution as an argument.')
+const runtime=supplied?path.resolve(supplied):path.dirname(require('electron'))
+const target=path.join(root,'out','Meow')
+const engine=path.resolve(process.argv[3]||path.join(root,'..','target','x86_64-pc-windows-gnu','release'))
+for(const exe of ['MeowEngine.exe','MeowJsWorker.exe'])if(!fs.existsSync(path.join(engine,exe)))throw Error('Missing Rust binary: '+exe)
+if(!fs.existsSync(path.join(runtime,'electron.exe')))throw Error('Missing electron.exe')
+if(fs.readFileSync(path.join(runtime,'version'),'utf8').trim().replace(/^v/,'')!==require('./package.json').devDependencies.electron)throw Error('Unexpected runtime version')
+fs.rmSync(target,{recursive:true,force:true})
+fs.cpSync(runtime,target,{recursive:true})
+fs.renameSync(path.join(target,'electron.exe'),path.join(target,'Meow.exe'))
+fs.rmSync(path.join(target,'resources','default_app.asar'),{force:true})
+const dest=path.join(target,'resources','app')
+fs.mkdirSync(dest,{recursive:true})
+for(const item of ['web','electron','package.json'])fs.cpSync(path.join(root,item),path.join(dest,item),{recursive:true})
+fs.mkdirSync(path.join(dest,'engine'),{recursive:true})
+fs.copyFileSync(path.join(engine,'MeowEngine.exe'),path.join(dest,'engine','MeowEngine.exe'))
+fs.copyFileSync(path.join(engine,'MeowJsWorker.exe'),path.join(dest,'engine','MeowJsWorker.exe'))
+console.log(path.join(target,'Meow.exe'))

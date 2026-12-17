@@ -1,0 +1,278 @@
+//! One connection pool. Redirects are followed explicitly so every hop is checked.
+pub mod cache;
+use crate::adblock;
+use encoding_rs::{Encoding, UTF_8};
+use std::sync::Arc;
+use std::{io::Cursor, sync::OnceLock, time::Duration};
+use url::Url;
+pub struct Response {
+    pub url: String,
+    pub bytes: Arc<[u8]>,
+    pub cached: bool,
+    pub enforcing_csp: bool,
+    pub mime: String,
+}
+pub fn allowed(s: &str) -> Result<Url, String> {
+    let url = Url::parse(s).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Нужен HTTP(S) адрес без логина и пароля".into());
+    }
+    let host = url.host_str().ok_or("Нет имени сайта")?;
+    if adblock::is_blocked_host(host) {
+        return Err(format!("Домен заблокирован: {host}"));
+    }
+    Ok(url)
+}
+pub fn resolve(base: &str, link: &str) -> Option<String> {
+    let url = Url::parse(base).ok()?.join(link.trim()).ok()?;
+    if url.as_str().len() > 8192 {
+        return None;
+    }
+    allowed(url.as_str()).ok().map(Into::into)
+}
+fn pool(local: bool) -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
+    (if local { &LOCAL } else { &AGENT }).get_or_init(|| {
+        #[allow(deprecated)] // Explicit ring backend for portable Windows GNU builds.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = ureq::Agent::config_builder();
+        let config = if local { config.proxy(None) } else { config };
+        #[cfg(test)]
+        let config = if let Some(path) = std::env::var_os("MEOW_TEST_CA_PEM") {
+            use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
+            let bytes = std::fs::read(path).expect("test CA file");
+            let roots: Vec<_> = parse_pem(&bytes)
+                .filter_map(|item| match item.unwrap() {
+                    PemItem::Certificate(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            assert!(!roots.is_empty());
+            config.tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::Specific(roots.into()))
+                    .build(),
+            )
+        } else {
+            config
+        };
+        config
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(14)))
+            .user_agent("MeowBrowser/0.7")
+            .build()
+            .into()
+    })
+}
+#[cfg(test)]
+pub fn get(s: &str, origin: Option<&str>, limit: u64) -> Result<Response, String> {
+    fetch(s, origin, limit, false)
+}
+pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result<Response, String> {
+    let mut url = allowed(s)?;
+    let site = origin.map(allowed).transpose()?;
+    for _ in 0..=6 {
+        if site.as_ref().is_some_and(|o| o.origin() != url.origin()) {
+            return Err("Внешний источник ресурса".into());
+        }
+        let mut request = url.clone();
+        request.set_fragment(None);
+        if let Some((bytes, mime)) = cache::lookup(request.as_str(), refresh) {
+            if bytes.len() as u64 > limit {
+                return Err("Ресурс превышает лимит".into());
+            }
+            return Ok(Response {
+                url: url.into(),
+                bytes,
+                mime,
+                cached: true,
+                enforcing_csp: false,
+            });
+        }
+        let start = std::time::Instant::now();
+        let local = matches!(request.host(), Some(url::Host::Domain("localhost")))
+            | matches!(request.host(),Some(url::Host::Ipv4(a)) if a.is_loopback())
+            | matches!(request.host(),Some(url::Host::Ipv6(a)) if a.is_loopback());
+        let req = pool(local).get(request.as_str());
+        let req = if refresh {
+            req.header("Cache-Control", "no-cache")
+        } else {
+            req
+        };
+        let mut r = req.call().map_err(|e| format!("Сеть: {e}"))?;
+        if r.status().is_redirection() {
+            let location = r
+                .headers()
+                .get("location")
+                .and_then(|s| s.to_str().ok())
+                .ok_or("Нет Location")?;
+            let mut next = allowed(url.join(location).map_err(|e| e.to_string())?.as_str())?;
+            if next.fragment().is_none() {
+                next.set_fragment(url.fragment())
+            }
+            if url.scheme() == "https" && next.scheme() != "https" {
+                return Err("Переход с HTTPS на HTTP отклонён".into());
+            }
+            url = next;
+            continue;
+        }
+        let mime = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let enforcing_csp = r.headers().contains_key("content-security-policy");
+        let bytes = r
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| format!("Ответ: {e}"))?;
+        let bytes: Arc<[u8]> = bytes.into();
+        if r.status() == 200 {
+            cache::store(request.as_str(), &bytes, &mime, r.headers(), start)
+        }
+        return Ok(Response {
+            cached: false,
+            enforcing_csp,
+            url: url.into(),
+            bytes,
+            mime,
+        });
+    }
+    Err("Слишком много перенаправлений".into())
+}
+fn charset(text: &str) -> Option<&'static Encoding> {
+    let lower = text.to_ascii_lowercase();
+    let tail = lower
+        .split_once("charset")?
+        .1
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .trim_start_matches(['"', '\'']);
+    Encoding::for_label(
+        tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .next()?
+            .as_bytes(),
+    )
+}
+impl Response {
+    pub fn text(&self) -> String {
+        let head =
+            String::from_utf8_lossy(&self.bytes[..self.bytes.len().min(4096)]).to_ascii_lowercase();
+        let encoding = Encoding::for_bom(&self.bytes)
+            .map(|p| p.0)
+            .or_else(|| charset(&self.mime))
+            .or_else(|| {
+                head.split("<meta")
+                    .skip(1)
+                    .find_map(|s| charset(s.split('>').next()?))
+            })
+            .unwrap_or(UTF_8);
+        encoding.decode(&self.bytes).0.into_owned()
+    }
+}
+pub fn picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(48 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let bmp = if decoded.width() > 1280 || decoded.height() > 1280 {
+        decoded.thumbnail(1280, 1280)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [bmp.width() as usize, bmp.height() as usize],
+        bmp.as_raw(),
+    ))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blocked_host_rejected() {
+        assert!(allowed("https://doubleclick.net./").is_err())
+    }
+    #[test]
+    fn encodings() {
+        let (v, _, _) = encoding_rs::WINDOWS_1251.encode("Привіт");
+        let r = Response {
+            bytes: v.into_owned().into(),
+            cached: false,
+            enforcing_csp: false,
+            mime: "text/html; charset=windows-1251".into(),
+            url: String::new(),
+        };
+        assert_eq!(r.text(), "Привіт")
+    }
+    #[test]
+    fn schemes() {
+        for s in [
+            "javascript:alert()",
+            "data:,text",
+            "file:///etc/hosts",
+            "https://a:b@host/",
+        ] {
+            assert_eq!(resolve("https://example.org/", s), None)
+        }
+    }
+    #[test]
+    #[ignore]
+    fn fetches_page_and_renders() {
+        let r = get("https://example.org/", None, 5000000).unwrap();
+        assert!(
+            !crate::render::layout::build_page(&r.url, &r.text())
+                .blocks
+                .is_empty()
+        )
+    }
+}
+#[cfg(test)]
+mod cache_integration {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    #[test]
+    fn fresh_hit_bypasses_network_and_reload_replaces_entry() {
+        let srv = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/doc", srv.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for body in ["first", "newer"] {
+                let (mut conn, _) = srv.accept().unwrap();
+                let headers = BufReader::new(&conn)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_lowercase();
+                assert_eq!(headers.contains("cache-control: no-cache"), body == "newer");
+                write!(conn,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nCache-Control: public,max-age=90\r\n\r\n{body}").unwrap();
+            }
+        });
+        assert_eq!(get(&url, None, 16).unwrap().text(), "first");
+        assert!(get(&url, None, 3).is_err());
+        assert!(get(&url, Some("https://example.org"), 16).is_err());
+        let hit = get(&format!("{url}#here"), None, 16).unwrap();
+        assert!(hit.cached);
+        assert!(hit.url.ends_with("#here"));
+        assert_eq!(fetch(&url, None, 16, true).unwrap().text(), "newer");
+        worker.join().unwrap();
+        assert_eq!(get(&url, None, 16).unwrap().text(), "newer");
+    }
+}

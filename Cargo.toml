@@ -1,0 +1,63 @@
+[package]
+name = "MeowBrowser"
+version = "0.11.0"
+edition = "2024"
+description = "Лёгкий браузер на Rust со своим движком"
+license = "GPL-3.0-only"
+
+[features]
+default = ["native-ui"]
+native-ui = ["dep:eframe"]
+
+[dependencies]
+# Окно + UI (адресная строка, кнопки). Бэкенд glow = OpenGL, лёгкий по памяти.
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "clipboard"] }
+# HTTP(S) клиент без сервера, rustls вместо OpenSSL (на Windows ничего ставить не надо)
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "brotli"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Разбор и склейка URL
+url = "2"
+httpdate = "1.0"
+rquickjs = "0.11"
+serde_json = "1"
+serde = {version="1",features=["derive"]}
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Pipes"] }
+
+[target.'cfg(target_os="linux")'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "MeowBrowser"
+path = "src/main.rs"
+required-features = ["native-ui"]
+test = false
+
+# Build real worker executable before running UI/IPC tests.
+[[test]]
+name = "engine"
+path = "src/engine_tests.rs"
+
+[[bin]]
+name = "MeowJsWorker"
+path = "src/worker_main.rs"
+test = false
+
+[[bin]]
+name = "MeowEngine"
+path = "src/host_main.rs"
+test = false

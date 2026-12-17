@@ -1,0 +1,29 @@
+name: MeowBrowser engine
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "12"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUST_TEST_THREADS: "3"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: rustfmt --edition 2024 --check src/modules.rs
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked --test engine
+      - name: Public HTTPS check
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo test --release --locked --test engine -- --include-ignored net::tests::fetches_page_and_renders
