@@ -51,9 +51,10 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke
 <button id="fwd" data-i18n-title="forward" title="Forward (Alt+→)"><svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
 <button id="reload" data-i18n-title="reload" title="Reload (Ctrl+R)"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg></button>
 <button id="home" data-i18n-title="home" title="Home"><svg viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/></svg></button>
-<div id="omni"><input id="addr" spellcheck="false" autocomplete="off" data-i18n-ph="search" placeholder="Search or address"></div>
+<div id="omni"><input id="addr" spellcheck="false" autocomplete="off" data-i18n-ph="search" placeholder="Search or address"><button id="favorite" data-i18n-title="addBookmark" title="Add bookmark" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg></button></div>
 <span id="status"></span><span id="note"></span>
 <button id="dl" data-i18n-title="downloads" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg><i id="badge"></i></button>
+<button id="book" data-i18n-title="bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-5-6 5z"/></svg></button>
 <div id="menu-wrap"><button id="menu" data-i18n-title="menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
 <div id="menu-pop">
 <button id="m-history"><svg viewBox="0 0 24 24"><path d="M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg><span data-i18n="history">History</span></button>
@@ -63,6 +64,43 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke
 </div></div>
 </div>
 <div id="progress"><div id="bar"></div></div>
+<style>
+:root{--accent:#2867bd;--surface:#fff;--toolbar:#e8eef7;--field:#f5f7fa;--line:#e1e6ed;--muted:#697586;--shadow:0 10px 32px #1c2b4a1c}
+:root[data-theme=dark]{--accent:#8db6ff;--surface:#22262e;--toolbar:#292e38;--field:#171a20;--line:#3a404c;--muted:#a1a9b5;--shadow:0 10px 32px #0006}
+body{background:var(--surface);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+#tabs{gap:3px;padding:3px 8px 0;background:linear-gradient(110deg,#e4ebf5,#e1ecf9 58%,#e5ecf6)}
+.tab{height:32px;width:145px;min-width:72px;padding:0 7px 0 11px;border-radius:10px 10px 0 0;background:#ffffff42;transition:background .16s ease,color .16s ease}
+.tab:hover{background:#ffffff9c}
+:root[data-theme=dark] .tab:hover{background:#ffffff10}
+.tab.on{background:var(--surface);box-shadow:none;color:var(--ink)}
+.tab .t{font-size:12px}
+.tab .x{width:21px;height:21px;border-radius:7px}
+.tab .x:hover{background:var(--line)}
+#add{margin:0 0 3px 2px;border-radius:8px}
+#winbar{background:transparent}
+#nav{height:46px;padding:0 9px;background:var(--surface);border-top:0;gap:3px;box-shadow:0 1px 5px #0000000d}
+#nav>button,#menu-wrap>button{width:31px;height:31px;border-radius:9px;color:var(--ink);opacity:.83}
+#nav>button:hover,#menu-wrap>button:hover{background:var(--field)}
+#nav>button svg,#menu-wrap>button svg{width:16px;height:16px}
+#omni{height:35px;margin:0 5px;padding:0 5px;background:var(--field);border:1px solid transparent;border-radius:12px;transition:border-color .16s ease,box-shadow .16s ease}
+#omni:hover,#omni:focus-within{border-color:color-mix(in srgb,var(--ink) 18%,var(--surface))}
+#omni>button{width:25px;height:25px;flex:none;border-radius:50%;color:var(--muted)}
+#omni>button svg{width:15px;height:15px}
+#addr{font-size:14px;color:var(--ink);padding:0 8px}
+#addr::placeholder{color:var(--muted)}
+#favorite{color:var(--muted)}
+#favorite[aria-pressed=true]{color:var(--accent)}
+#favorite[aria-pressed=true] svg path{fill:currentColor}
+#book{margin-left:1px}
+#dl{position:relative}
+#badge{position:absolute;top:3px;right:3px;width:7px;height:7px;min-width:0;border:1px solid var(--surface)}
+#status{color:var(--accent);font-size:11px}
+#menu-pop{top:39px;background:var(--surface);border-color:var(--line);box-shadow:var(--shadow);border-radius:12px}
+#menu-pop button{border-radius:8px}
+#progress{bottom:0}
+@media(max-width:760px){#nav{padding:0 5px;gap:2px}#home{display:none}#addr{font-size:15px}.tab{width:140px}}
+@media(max-width:500px){#favorite{display:none}#book{display:none}#status{display:none!important}.tab{width:120px}}
+</style>
 <script>
 const send=o=>window.ipc.postMessage(JSON.stringify(o));
 const $=id=>document.getElementById(id);
@@ -88,6 +126,8 @@ function render(){
  }
  const a=st.tabs.find(t=>t.id===st.active);
  if(a&&!editing&&(a.url!==lastUrl||document.activeElement!==$('addr'))){$('addr').value=a.url;lastUrl=a.url}
+ $('favorite').setAttribute('aria-pressed',String(!!a?.bookmarked));
+ $('favorite').disabled=!a||a.empty;
  $('reload').innerHTML=a&&a.loading?X:RELOAD;
  $('reload').title=a&&a.loading?M('stop'):M('reload');
  $('badge').style.display=st.dlActive?'block':'none';
@@ -108,6 +148,8 @@ $('add').onclick=()=>send({cmd:'new'});
 $('back').onclick=()=>send({cmd:'back'});
 $('fwd').onclick=()=>send({cmd:'forward'});
 $('home').onclick=()=>send({cmd:'go',text:''});
+$('favorite').onclick=()=>send({cmd:'bm-toggle'});
+$('book').onclick=()=>send({cmd:'page',page:'bookmarks'});
 $('dl').onclick=()=>send({cmd:'page',page:'downloads'});
 $('reload').onclick=()=>{const a=st.tabs.find(t=>t.id===st.active);send({cmd:a&&a.loading?'stop':'reload'})};
 $('menu').onclick=e=>{e.stopPropagation();const p=$('menu-pop');const open=!p.classList.contains('open');p.classList.toggle('open',open);send({cmd:'menu',open})};

@@ -5,14 +5,14 @@ main{width:min(930px,90%);margin:55px auto 100px}h1{font-size:clamp(38px,6vw,65p
 @media(max-width:550px){td,th{font-size:13px;padding:9px 3px}header{gap:5px}button,header a{font-size:12px;padding:7px 10px}}
 @media print{header,nav,button,figure{display:none}main{margin:0;width:100%}h2{break-after:avoid}tr,pre{break-inside:avoid}}
 </style>
-<header><a href="./">← Новая вкладка</a><button onclick="print()">Печать / PDF</button></header>
+<header><a href="/toolbar" target="_top">← Новая вкладка</a><button onclick="print()">Печать / PDF</button></header>
 <main><small>MEOW　 /　 1.4　 ·　 Руководство</small>
 <h1>Интерфейс Meow</h1>
 <p>В основе этого стиля лежит светлый минимализм. Верхняя панель собирает управление окном в две узкие строки. В центре остаётся одно действие — ввести адрес или запрос. Чёрный круг со стрелкой первым притягивает взгляд, а бледный знак помогает найти центр.</p>
 <p>Это независимый разбор одного кадра 930 × 566. Размеры, начертания и цвета подобраны по изображению. Поведение, мобильная версия и меню разработаны для этого прототипа. Atlas Study — рабочее название реконструкции.</p>
 <nav><a href="#meow">Meow 1.4</a><a href="#layout">Композиция</a><a href="#palette">Палитра</a><a href="#type">Шрифт</a><a href="#parts">Компоненты</a><a href="#states">Состояния</a><a href="#mobile">Адаптация</a><a href="#css">CSS</a></nav>
 <button id="wide" class="on" onclick="size(930)">930 × 566</button> <button id="thin" onclick="size(390)">390 × 760</button>
-<figure><iframe src="./" title="Рабочий пример новой вкладки"></iframe></figure>
+<figure><iframe src="/toolbar" title="Рабочий пример новой вкладки"></iframe></figure>
 <small>В примере можно вводить текст. Enter откроет результат во внешней вкладке.</small>
 <h2 id="meow">Meow 1.4　Рабочий интерфейс</h2>
 <p>В Windows-версии Electron заголовок и вкладки объединены в панель высотой 46 px. Справа остаются системные кнопки Windows. Чтобы переместить окно, потяните за свободный участок панели. Двойной щелчок по нему меняет размер окна.</p>
@@ -87,7 +87,7 @@ main{width:min(930px,90%);margin:55px auto 100px}h1{font-size:clamp(38px,6vw,65p
 [role="option"][aria-selected="true"] {
   background: var(--ice);
 }</pre>
-<p><a href="style.css" download>Скачать style.css</a>　·　<a href="./">Открыть новую вкладку</a></p>
+<p><a href="style.css" download>Скачать style.css</a>　·　<a href="/toolbar" target="_top">Открыть новую вкладку</a></p>
 </main><script>
 for(const [hex,role] of Object.entries({FFFFFF:'Рабочая область и активная вкладка',E1ECF9:'Середина полосы вкладок',EFF5FF:'Активная подсказка',E8E8E8:'Контур поля и меню',CECECE:'Исходный знак Atlas','63686E':'Значки навигации',191919:'Основной текст','000000':'Круг отправки','5089CB':'Клавиатурный фокус кнопок'})){
 let row=document.querySelector('table#colors').insertRow();row.insertCell().innerHTML='<i style="background:#'+hex+'"></i>#'+hex;row.insertCell().textContent=role}

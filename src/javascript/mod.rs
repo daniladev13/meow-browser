@@ -1,4 +1,4 @@
-//! Opt-in local scripts. A session owns one QuickJS runtime in a child process.
+//! Sandboxed page scripts. A session owns one QuickJS runtime in a child process.
 //! No file, network, module loader, or native callbacks are exposed to scripts.
 mod process;
 pub mod sandbox;
@@ -23,6 +23,12 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub struct Source {
     pub html: String,
     pub styles: std::collections::HashMap<String, String>,
+    pub csp: Vec<String>,
+}
+#[derive(serde::Deserialize, serde::Serialize)]
+struct WorkerSource {
+    html: String,
+    csp: Vec<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Trust {
@@ -55,6 +61,107 @@ fn trust(address: &str) -> Trust {
 }
 pub fn local(url: &str) -> bool {
     trust(url) == Trust::Local
+}
+pub fn enabled(url: &str) -> bool {
+    local(url) || remote(url)
+}
+pub fn remote(url: &str) -> bool {
+    trust(url) == Trust::Web
+}
+fn classic_inline_script(element: &Element) -> bool {
+    element.tag == "script"
+        && element.attr("src").is_none()
+        && matches!(
+            element
+                .attr("type")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "" | "text/javascript" | "application/javascript"
+        )
+}
+fn script_sources(policy: &str) -> Option<Vec<&str>> {
+    let mut elem = None;
+    let mut script = None;
+    let mut default = None;
+    for directive in policy.split(';') {
+        let mut words = directive.split_whitespace();
+        let Some(name) = words.next() else {
+            continue;
+        };
+        let sources: Vec<_> = words.collect();
+        match name.to_ascii_lowercase().as_str() {
+            "script-src-elem" if elem.is_none() => elem = Some(sources),
+            "script-src" if script.is_none() => script = Some(sources),
+            "default-src" if default.is_none() => default = Some(sources),
+            _ => {}
+        }
+    }
+    elem.or(script).or(default)
+}
+fn csp_allows_inline(policy: &str, script: &Element) -> bool {
+    if policy.split(';').any(|directive| {
+        let mut words = directive.split_whitespace();
+        words
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+            && !words.any(|token| token.eq_ignore_ascii_case("allow-scripts"))
+    }) {
+        return false;
+    }
+    let Some(sources) = script_sources(policy) else {
+        return true;
+    };
+    if let Some(nonce) = script.attr("nonce") {
+        let expected = format!("'nonce-{nonce}'");
+        if sources.iter().any(|source| *source == expected) {
+            return true;
+        }
+    }
+    let has_nonce_or_hash = sources.iter().any(|source| {
+        let source = source.to_ascii_lowercase();
+        source.starts_with("'nonce-")
+            || source.starts_with("'sha256-")
+            || source.starts_with("'sha384-")
+            || source.starts_with("'sha512-")
+    });
+    !has_nonce_or_hash
+        && sources
+            .iter()
+            .any(|source| source.eq_ignore_ascii_case("'unsafe-inline'"))
+}
+fn policies_for(dom: &Element, headers: &[String]) -> Vec<String> {
+    let mut policies = headers.to_vec();
+    dom.visit_active(&mut |element| {
+        if element.tag == "meta"
+            && element
+                .attr("http-equiv")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("content-security-policy"))
+            && let Some(content) = element.attr("content")
+        {
+            policies.push(content.to_owned());
+        }
+    });
+    policies
+}
+pub fn inline_script_policy(html: &str, headers: &[String]) -> (bool, bool) {
+    let dom = crate::html::parse(html);
+    let policies = policies_for(&dom, headers);
+    let mut has_inline = false;
+    let mut allowed = false;
+    dom.visit_active(&mut |element| {
+        if classic_inline_script(element) {
+            has_inline = true;
+            if policies
+                .iter()
+                .all(|policy| csp_allows_inline(policy, element))
+            {
+                allowed = true;
+            }
+        }
+    });
+    (has_inline, allowed)
 }
 #[derive(serde::Deserialize)]
 struct Snapshot {
@@ -105,8 +212,8 @@ impl Session {
         source: Arc<Source>,
         ctx: egui::Context,
     ) -> Result<Self, String> {
-        if !matches!(trust(&url), Trust::Lab | Trust::Local) {
-            return Err("JS разрешён только для локального документа".into());
+        if !matches!(trust(&url), Trust::Lab | Trust::Local | Trust::Web) {
+            return Err("JS разрешён только для HTTP(S) и локального документа".into());
         }
         #[cfg(test)]
         {
@@ -212,14 +319,18 @@ pub fn worker() -> Result<(), String> {
     let mut output = std::io::stdout().lock();
     let first = read(&mut input, None, &[START]).map_err(|e| e.to_string())?;
     let mut route = first.route;
-    let src = String::from_utf8(first.body).map_err(|e| e.to_string())?;
     if let Err(e) = sandbox::enter() {
         let _ = send(&mut output, route, FAILURE, e.as_bytes());
         return Err(e);
     }
+    let source: WorkerSource = serde_json::from_slice(&first.body).map_err(|error| {
+        let message = format!("Invalid JavaScript source: {error}");
+        let _ = send(&mut output, route, FAILURE, message.as_bytes());
+        message
+    })?;
     let mut previous = String::new();
     let mut tick = false;
-    let result = run(&src, |json, delay| {
+    let result = run(&source.html, &source.csp, |json, delay| {
         if tick && previous == json {
             send(&mut output, route, UNCHANGED, &delay.to_le_bytes()).map_err(|e| e.to_string())?;
         } else {
@@ -254,36 +365,19 @@ pub fn worker() -> Result<(), String> {
 }
 fn run(
     src: &str,
+    headers: &[String],
     mut exchange: impl FnMut(&str, u32) -> Result<Option<i64>, String>,
 ) -> Result<(), String> {
     let dom = crate::html::parse(src);
-    let mut meta_csp = false;
-    dom.visit_active(&mut |e| {
-        if e.tag == "meta"
-            && e.attr("http-equiv")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy"))
-        {
-            meta_csp = true
-        }
-    });
-    if meta_csp {
-        return Err("CSP: выполнение скриптов временно отключено".into());
-    }
-
+    let policies = policies_for(&dom, headers);
     let mut scripts = vec![];
     let mut count = 0;
     dom.visit_active(&mut |e| {
         count += 1;
-        if e.tag == "script"
-            && e.attr("src").is_none()
-            && matches!(
-                e.attr("type")
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "" | "text/javascript" | "application/javascript"
-            )
+        if classic_inline_script(e)
+            && policies
+                .iter()
+                .all(|policy| csp_allows_inline(policy, e))
         {
             scripts.push(e.text())
         }
@@ -554,29 +648,57 @@ mod tests {
         assert!(frame(&mut s).err().unwrap().contains("времени"));
     }
     #[test]
-    fn remote_blocked_and_no_host_bindings() {
-        assert!(
-            Session::start(
-                "https://example.org".into(),
-                Default::default(),
-                Default::default()
-            )
-            .is_err()
-        );
-        let mut s = session(
-            "<script src='/ignored.js'>throw Error('external')</script><script>console.log(typeof fetch,typeof require,typeof process,typeof std)</script>",
+    fn remote_inline_scripts_run_without_host_bindings() {
+        let mut s = Session::start(
+            "https://example.org/".into(),
+            Arc::new(Source {
+                html: "<title>remote page</title><script>console.log('blocked')</script><script nonce='allowed'>document.title='remote script ran';console.log(typeof fetch,typeof require,typeof process,typeof std)</script><script src='/ignored.js'>throw Error('external')</script>".into(),
+                csp: vec!["script-src 'nonce-allowed'".into()],
+                ..Default::default()
+            }),
+            Default::default(),
+        )
+        .unwrap();
+        let frame = frame(&mut s).unwrap();
+        assert_eq!(frame.page.title, "remote script ran");
+        assert_eq!(frame.logs, ["undefined undefined undefined undefined"])
+    }
+    #[test]
+    fn csp_unsafe_inline_is_ignored_when_nonce_or_hash_is_present() {
+        let html = "<script>document.title='run'</script>";
+        assert_eq!(
+            inline_script_policy(html, &["script-src 'unsafe-inline'".into()]),
+            (true, true)
         );
         assert_eq!(
-            frame(&mut s).unwrap().logs,
-            ["undefined undefined undefined undefined"]
-        )
+            inline_script_policy(
+                html,
+                &["script-src 'unsafe-inline' 'nonce-required'".into()]
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            inline_script_policy(
+                "<script nonce='wrong'>document.title='run'</script>",
+                &["script-src 'nonce-allowed'".into()]
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            inline_script_policy(html, &["script-src 'sha256-abc'".into()]),
+            (true, false)
+        );
+        assert_eq!(
+            inline_script_policy(html, &["sandbox allow-forms".into()]),
+            (true, false)
+        );
     }
     #[test]
     fn enforcing_meta_csp_keeps_scripts_disabled() {
         let mut s = session(
-            "<meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\"><script>throw new Error('must not execute')</script>",
+            "<title>safe</title><meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\"><script>document.title='must not execute'</script>",
         );
-        assert!(frame(&mut s).err().unwrap().starts_with("CSP:"));
+        assert_eq!(frame(&mut s).unwrap().page.title, "safe");
     }
     #[test]
     fn exceptions_reported() {

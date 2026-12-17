@@ -10,4 +10,15 @@
 *.png binary
 *.ico binary
 *.jpg binary
+*.jpeg binary
 *.webp binary
+*.gif binary
+*.bmp binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.exe binary
+*.dll binary
+*.pdb binary
+*.msi binary
+*.zip binary

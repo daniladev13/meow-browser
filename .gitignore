@@ -3,6 +3,12 @@
 /dist/
 /out/
 
+# IDE and local workspace state
+.vs/
+.idea/
+*.user
+*.suo
+
 **/node_modules/
 /frontend/out/
 /frontend/dist/
@@ -16,10 +22,14 @@
 
 *.log
 npm-debug.log*
+*.tmp
+*.bak
 
 *.exe
 *.dll
 *.pdb
+*.msi
+*.zip
 *.obj
 *.lib
 *.ilk
@@ -36,3 +46,4 @@ npm-debug.log*
 
 .DS_Store
 Thumbs.db
+desktop.ini

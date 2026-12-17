@@ -123,7 +123,7 @@ impl Job {
             text
         };
         let mut skipped = 0;
-        let mut source = (crate::javascript::local(&res.url)
+        let mut source = (crate::javascript::enabled(&res.url)
             && html.len() <= 512 * 1024
             && res.mime.starts_with("text/html")
             && html.to_ascii_lowercase().contains("<script"))
@@ -147,13 +147,17 @@ impl Job {
                 }
             }
         });
-        if source.is_some() && res.enforcing_csp {
-            source = None;
-            page.scripts_blocked = true;
-        }
         if let Some(mut js) = source {
-            js.html = html;
-            page.source = Some(Arc::new(js))
+            let (has_inline, allowed) =
+                crate::javascript::inline_script_policy(&html, &res.csp);
+            if has_inline && !allowed {
+                page.scripts_blocked = true;
+            }
+            if allowed {
+                js.html = html;
+                js.csp = res.csp;
+                page.source = Some(Arc::new(js));
+            }
         }
         let sources = page.images.clone();
         send(Output::Ready(page, start.elapsed().as_millis()));
@@ -286,6 +290,41 @@ mod tests {
             assert!(p.text.contains("Visible"));
             assert!(matches!(rx.recv(), Ok(Message(_, Output::Done(0, 0)))));
         }
+        worker.join().unwrap();
+    }
+    #[test]
+    fn allows_inline_script_with_matching_header_nonce() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let body = "<script nonce='allowed'>document.title='ran'</script>";
+            let (mut conn, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&conn);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            write!(conn,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Security-Policy: script-src 'nonce-allowed'\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+        });
+        let (tx, rx) = mpsc::channel();
+        Job {
+            refresh: false,
+            id: 43,
+            url: origin,
+            cancel: Default::default(),
+            ctx: Context::default(),
+        }
+        .load(&tx);
+        let Message(_, Output::Ready(page, _)) = rx.recv().unwrap() else {
+            panic!("missing page")
+        };
+        assert!(!page.scripts_blocked);
+        let source = page.source.expect("nonce-authorized script source");
+        assert_eq!(source.csp, ["script-src 'nonce-allowed'"]);
+        assert!(source.html.contains("nonce='allowed'"));
+        assert!(matches!(rx.recv(), Ok(Message(_, Output::Done(0, 0)))));
         worker.join().unwrap();
     }
     #[test]

@@ -84,6 +84,15 @@ impl Tab {
             Err(e) => self.js_error = Some(e),
         }
     }
+    fn start_remote_js_if_needed(&mut self, ctx: &Context) {
+        if self.js.is_none()
+            && self.js_error.is_none()
+            && javascript::remote(&self.page.url)
+            && self.page.source.is_some()
+        {
+            self.start_js(ctx);
+        }
+    }
     fn poll_js(&mut self) -> bool {
         match self.js.as_mut().and_then(|s| s.poll()) {
             Some(Ok(mut frame)) => {
@@ -107,6 +116,14 @@ impl Tab {
             egui::Panel::top("scripts").show(ui, |ui| {
                 ui.label("JavaScript отключён: Content-Security-Policy");
             });
+            return;
+        }
+        if javascript::remote(&self.page.url) {
+            if let Some(error) = &self.js_error {
+                egui::Panel::top("scripts").show(ui, |ui| {
+                    ui.label(format!("JavaScript: {error}"));
+                });
+            }
             return;
         }
         if self.editor.is_none() && self.page.source.is_none() {
@@ -210,7 +227,7 @@ impl Tab {
         }
         self.pos = self.history.len() - 1
     }
-    fn receive(&mut self, id: u64, msg: Output, ctx: &Context) {
+    fn receive(&mut self, id: u64, msg: Output, ctx: &Context, active: bool) {
         if self.job != id || self.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -229,6 +246,9 @@ impl Tab {
                 self.history[self.pos] = page.url.clone();
                 self.page = page;
                 self.elapsed = elapsed;
+                if active {
+                    self.start_remote_js_if_needed(ctx);
+                }
             }
             Output::Image(src, img) => {
                 let tex = ctx.load_texture(
@@ -431,8 +451,9 @@ impl App {
             tab.poll_js();
         }
         while let Ok(Message(id, msg)) = self.pool.rx.try_recv() {
+            let active = self.tabs[self.active].job == id;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.job == id) {
-                t.receive(id, msg, ctx)
+                t.receive(id, msg, ctx, active)
             }
         }
     }
@@ -830,10 +851,10 @@ mod tests {
         let ctx = Context::default();
         let mut tab = Tab::default();
         tab.job = 5;
-        tab.receive(4, Output::Failed("old".into()), &ctx);
+        tab.receive(4, Output::Failed("old".into()), &ctx, true);
         assert!(tab.error.is_none());
         tab.stop();
-        tab.receive(5, Output::Failed("cancel".into()), &ctx);
+        tab.receive(5, Output::Failed("cancel".into()), &ctx, true);
         assert!(tab.error.is_none());
         for url in ["a", "b", "c"] {
             tab.push(url.into())
@@ -841,6 +862,34 @@ mod tests {
         tab.pos = 1;
         tab.push("d".into());
         assert_eq!(tab.history, ["a", "b", "d"]);
+    }
+    #[test]
+    fn remote_pages_start_javascript_when_activated() {
+        let ctx = Context::default();
+        let mut tab = Tab::default();
+        let url = "https://example.org/".to_string();
+        tab.job = 1;
+        tab.address = url.clone();
+        tab.history.push(url.clone());
+        tab.receive(
+            1,
+            Output::Ready(
+                Page {
+                    url,
+                    source: Some(Arc::new(javascript::Source {
+                        html: "<script>document.title='ready'</script>".into(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                0,
+            ),
+            &ctx,
+            false,
+        );
+        assert!(tab.js.is_none());
+        tab.start_remote_js_if_needed(&ctx);
+        assert!(tab.js.is_some());
     }
 }
 #[cfg(test)]

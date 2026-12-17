@@ -1,61 +1,14 @@
-# Meow 0.8.0
+# Browser interface
 
-Актуальная сборка требует два Rust EXE и Electron. См. [архитектуру](../docs/ARCHITECTURE-0.8.md). Старые инструкции 1.4 ниже — только история UI/WebView2.
+`web/` is the active MeowBrowser interface. The Rust/Wry shell serves its
+`index.html`, `style.css`, `app.js`, and assets directly inside the browser
+window. The native website WebViews are positioned in the interface's `#page`
+area, so the UI in `web/` is the actual browser chrome and new-tab experience.
 
-# Meow 1.4
-
-Один интерфейс для сайта, Electron и WebView2. Файлы интерфейса находятся в web/. Меняйте эту папку, затем заново собирайте приложение. Веб-часть не требует сборщика.
-
-## Electron для Windows x64
-
-Готовая сборка поставляется отдельно. Распакуйте её полностью и запустите Meow.exe. Для работы из исходников установите Node.js 24 x64, откройте терминал рядом с package.json и выполните команды по порядку.
+Build the integrated Windows application from the repository root:
 
 ```powershell
-npm ci
-npm test
-npm start
+cargo build --locked --release --bin MeowBrowser
 ```
 
-После закрытия окна выполните сборку.
-
-```powershell
-npm run build:win
-```
-
-Результат находится в out/Meow/Meow.exe. При повторной сборке заменяется вся папка out/Meow. Распространяйте папку целиком вместе с лицензиями. Для ручной сборки на другой ОС скрипт принимает путь к распакованному дистрибутиву Electron 45.7.0 win32-x64, проверенному по SHA-256.
-
-```sh
-node package-win.cjs /path/to/extracted-runtime
-```
-
-Оболочка загружается из web/index.html. В electron/main.cjs для сайтов создаются отдельные WebContentsView с общим разделом данных persist:meow-pages. Интерфейс и страницы обмениваются событиями через основной процесс. Только локальной оболочке доступен API из electron/preload.cjs. При открытии меню или подсказок нативная страница временно скрывается. Возврат по истории заново загружает адрес. Внутренние переходы сайтов могут отсутствовать в общем журнале.
-
-## WebView2 для Windows
-
-В папке webview2 находится отдельный пример на C# и WinForms. Потребуются .NET 8 SDK и Microsoft Edge WebView2 Runtime. Соберите его из корневой папки.
-
-```powershell
-dotnet run --project webview2/MeowWebView.csproj
-dotnet publish webview2/MeowWebView.csproj -c Release -r win-x64 --self-contained true -o out/WebView2
-```
-
-Этот вариант открывает внешние ссылки в системном браузере. Виртуальный хост meow.invalid обслуживает только локальную папку web/. Для встраивания в свой проект загружайте index.html?app=1 и обрабатывайте сообщение {"type":"open-url","url":"https://example.org/"}. Проверяйте источник сообщения и разрешайте только HTTP(S). Не передавайте мост нативных вызовов сторонним страницам.
-
-## Проверка интерфейса
-
-Откройте web/index.html для обычной версии. В режиме приложения внешняя рамка скрыта, поле на стартовой странице пустое. В обычной версии оставлен пример vrbo. Выбор темы, история и закладки хранятся в профиле каждой оболочки отдельно. Документация находится в web/guide.html.
-
-1. Проверьте, что meow://newtab виден без наведения и по клику адрес выделяется.
-2. Введите meow://settings/appearance и переключите тему. Проверьте meow://bookmarks и meow://history.
-3. В Electron попробуйте Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+R, Alt+← и Alt+→. Проверьте переход на https://example.org и возврат к стартовой странице.
-4. Закройте и откройте приложение с включённым восстановлением вкладок.
-
-## Границы тестовой версии
-
-Это экспериментальная сборка без подписи разработчика и без автоматических обновлений. Не используйте её как основной браузер для чувствительных данных. Загрузка файлов и запросы разрешений внешних страниц в Electron отключены. Расширений и синхронизации нет. Очистка журнала Meow не удаляет cookies, данные сайтов или отдельно сохранённую сессию. Windows-сборку и проект WebView2 нужно проверить на целевой системе.
-
-## Панель Windows 1.4
-
-В основной сборке для Windows Electron рисует вкладки в области заголовка окна. Системные кнопки Windows остаются справа. Цвет кнопок и панели меняется вместе с темой. Свободное место между плюсом и списком вкладок предназначено для перетаскивания окна. Пример WebView2 использует стандартную рамку WinForms.
-
-Открытие и закрытие вкладок можно отключить в meow://settings/appearance. Настройка уменьшения движения в системе имеет приоритет. На узких вкладках для закрытия используйте среднюю кнопку мыши, контекстное меню или Ctrl+W. Ctrl+Tab и Ctrl+Shift+Tab меняют вкладку. Колесо мыши прокручивает переполненный ряд.
+The interface is static and has no separate Node.js build step.

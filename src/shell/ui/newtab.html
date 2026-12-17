@@ -34,12 +34,22 @@ body{
  align-items:center;
  justify-content:center;
  overflow-x:hidden;
- background:var(--page);
+ background:radial-gradient(ellipse at 5% 58%,#d8ebff,transparent 58%),linear-gradient(120deg,#eaf0ff,#def6fc 42%,#fafcfc 74%,#dff6fc);
  color:var(--ink);
  font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
 }
+body::before{
+ content:"";
+ position:fixed;
+ inset:8px 2.15% 0;
+ border-radius:9px 9px 0 0;
+ background:var(--menu);
+ box-shadow:0 0 0 1px #00000008,0 4px 20px #5a73900a;
+}
 button,input{font:inherit}
 .start{
+ position:relative;
+ z-index:1;
  width:100%;
  display:flex;
  flex-direction:column;
@@ -49,11 +59,11 @@ button,input{font:inherit}
 }
 .cat{
  display:block;
- width:clamp(118px,16vw,174px);
+ width:clamp(42px,4vw,54px);
  height:auto;
- max-height:clamp(148px,23vh,205px);
+ max-height:72px;
  object-fit:contain;
- margin:0 0 19px;
+ margin:0 0 29px;
  user-select:none;
  -webkit-user-drag:none;
 }
@@ -61,34 +71,31 @@ button,input{font:inherit}
  position:relative;
  display:flex;
  align-items:center;
- gap:13px;
  width:min(690px,100%);
 }
-.engine-wrap{position:relative;flex:none}
+.engine-wrap{position:relative;flex:none;display:grid;place-items:center}
 .engine-trigger{
- width:54px;
- height:54px;
+ width:34px;
+ height:34px;
  display:grid;
  place-items:center;
- border:1px solid #e5eaf1;
- border-radius:17px;
- background:#fff;
+ border:0;
+ border-radius:50%;
+ background:transparent;
  color:#62738b;
- box-shadow:0 4px 15px rgba(34,54,84,.07);
  cursor:pointer;
- transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease,color .16s ease;
+ transition:transform .16s ease,background .16s ease,color .16s ease;
 }
 .engine-trigger:hover,.engine-trigger[aria-expanded=true]{
  color:#477bc2;
- border-color:#c8d8ed;
- box-shadow:0 6px 19px rgba(34,75,130,.12);
+ background:rgba(127,148,176,.12);
 }
 .engine-trigger:active{transform:scale(.96)}
 .engine-trigger:focus-visible,.engine-option:focus-visible,.search-input:focus-visible{
  outline:3px solid rgba(71,123,194,.25);
  outline-offset:2px;
 }
-.engine-trigger svg{width:23px;height:23px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round}
+.engine-trigger svg{width:20px;height:20px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round}
 .engine-menu{
  position:absolute;
  left:0;
@@ -136,20 +143,20 @@ button,input{font:inherit}
 .search-form{
  flex:1;
  min-width:0;
- height:62px;
+ height:56px;
  display:flex;
  align-items:center;
- gap:13px;
- padding:0 20px 0 22px;
+ gap:6px;
+ padding:0 11px;
  border:1px solid #e3e8ef;
- border-radius:19px;
+ border-radius:16px;
  background:#fff;
- box-shadow:0 7px 25px rgba(37,57,86,.09),0 1px 3px rgba(37,57,86,.04);
- transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease;
+ box-shadow:0 2px 6px #00000003;
+ transition:border-color .18s ease,box-shadow .18s ease;
 }
 .search-form:focus-within{
  border-color:#b9cce5;
- box-shadow:0 9px 30px rgba(45,88,145,.13),0 0 0 3px rgba(71,123,194,.08);
+ box-shadow:0 5px 24px #19273b0e,0 1px 4px #122c4806;
 }
 .search-input{
  flex:1;
@@ -179,19 +186,61 @@ button,input{font:inherit}
 }
 .search-submit:hover{background:#f0f4fa;color:#477bc2}
 .search-submit svg{width:20px;height:20px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.shortcuts{
+ display:flex;
+ justify-content:center;
+ gap:6px;
+ flex-wrap:wrap;
+ width:min(690px,100%);
+ margin:25px auto 0;
+}
+.shortcut{
+ width:88px;
+ min-height:84px;
+ display:flex;
+ flex-direction:column;
+ align-items:center;
+ justify-content:center;
+ gap:10px;
+ border:0;
+ border-radius:17px;
+ background:transparent;
+ color:var(--ink);
+ cursor:pointer;
+ transition:background .16s ease,transform .12s ease;
+}
+.shortcut:hover{background:rgba(127,148,176,.12)}
+.shortcut:active{transform:scale(.97)}
+.shortcut-icon{
+ width:46px;
+ height:46px;
+ display:grid;
+ place-items:center;
+ border-radius:50%;
+ background:#f5f6f8;
+ color:var(--accent);
+ font-size:18px;
+ font-weight:650;
+}
+.shortcut-label{max-width:76px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 @media(max-width:520px){
  body{padding:20px 14px}
- .search-row{gap:9px}
- .engine-trigger{width:48px;height:52px;border-radius:15px}
- .search-form{height:58px;padding:0 14px 0 17px;border-radius:17px}
+ .engine-trigger{width:32px;height:32px}
+ .search-form{height:52px;padding:0 8px;border-radius:12px}
  .search-input{font-size:15px}
+ .shortcuts{gap:2px;margin-top:12px}
+ .shortcut{width:20%;min-height:74px}
+ .shortcut-icon{width:40px;height:40px}
 }
 @media(max-height:520px){
  body{align-items:flex-start;padding-top:18px}
  .start{transform:none}
- .cat{width:94px;max-height:116px;margin-bottom:10px}
- .search-form{height:52px}
- .engine-trigger{height:48px}
+ .cat{width:42px;max-height:58px;margin-bottom:16px}
+ .search-form{height:48px}
+ .engine-trigger{height:32px}
+ .shortcuts{margin-top:8px}
+ .shortcut{min-height:64px;gap:5px}
+ .shortcut-icon{width:34px;height:34px}
 }
 </style>
 </head>
@@ -199,23 +248,37 @@ button,input{font:inherit}
 <main class="start">
  <img class="cat" src="logo.png" alt="MeowBrowser" draggable="false">
  <div class="search-row">
-  <div class="engine-wrap">
-   <button class="engine-trigger" id="engine-trigger" type="button" aria-label="Выбрать поисковик" aria-haspopup="menu" aria-expanded="false" title="Выбрать поисковик">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-   </button>
-   <div class="engine-menu" id="engine-menu" role="menu" aria-label="Поисковик">
-    <div class="engine-menu-title" id="engine-menu-title">Поисковик</div>
-    <button class="engine-option" type="button" role="menuitemradio" data-engine="google" aria-checked="true"><span>Google</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-    <button class="engine-option" type="button" role="menuitemradio" data-engine="duckduckgo" aria-checked="false"><span>DuckDuckGo</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-   </div>
-  </div>
   <form class="search-form" id="search-form" role="search">
+   <div class="engine-wrap">
+    <button class="engine-trigger" id="engine-trigger" type="button" aria-label="Выбрать поисковик" aria-haspopup="menu" aria-expanded="false" title="Выбрать поисковик">
+     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <div class="engine-menu" id="engine-menu" role="menu" aria-label="Поисковик">
+     <div class="engine-menu-title" id="engine-menu-title">Поисковик</div>
+     <button class="engine-option" type="button" role="menuitemradio" data-engine="google" aria-checked="true"><span>Google</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+     <button class="engine-option" type="button" role="menuitemradio" data-engine="duckduckgo" aria-checked="false"><span>DuckDuckGo</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+   </div>
    <input class="search-input" id="search-input" type="search" name="q" autocomplete="off" spellcheck="false" placeholder="Поиск в интернете" aria-label="Поисковый запрос">
    <button class="search-submit" type="submit" aria-label="Найти" title="Найти">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
    </button>
   </form>
  </div>
+  <nav class="shortcuts" aria-label="Быстрые ссылки">
+   <button class="shortcut" type="button" data-url="https://www.google.com">
+    <span class="shortcut-icon">G</span><span class="shortcut-label">Google</span>
+   </button>
+   <button class="shortcut" type="button" data-url="https://www.youtube.com">
+    <span class="shortcut-icon">▶</span><span class="shortcut-label">YouTube</span>
+   </button>
+   <button class="shortcut" type="button" data-url="https://github.com">
+    <span class="shortcut-icon">GH</span><span class="shortcut-label">GitHub</span>
+   </button>
+   <button class="shortcut" type="button" data-url="https://www.wikipedia.org">
+    <span class="shortcut-icon">W</span><span class="shortcut-label">Wikipedia</span>
+   </button>
+  </nav>
 </main>
 <script>
 'use strict';
@@ -275,6 +338,9 @@ $('search-form').addEventListener('submit',event => {
  if(!query) return;
  closeMenu();
  send({cmd:'go',text:query});
+});
+document.querySelectorAll('.shortcut').forEach(button => {
+ button.addEventListener('click',() => send({cmd:'go',text:button.dataset.url}));
 });
 window.addEventListener('meow-settings',() => {
  const settings = window.meowSettings || {};

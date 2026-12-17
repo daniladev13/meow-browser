@@ -9,7 +9,7 @@ pub struct Response {
     pub url: String,
     pub bytes: Arc<[u8]>,
     pub cached: bool,
-    pub enforcing_csp: bool,
+    pub csp: Vec<String>,
     pub mime: String,
 }
 pub fn allowed(s: &str) -> Result<Url, String> {
@@ -90,7 +90,7 @@ pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result
                 bytes,
                 mime,
                 cached: true,
-                enforcing_csp: false,
+                csp: Vec::new(),
             });
         }
         let start = std::time::Instant::now();
@@ -126,7 +126,17 @@ pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let enforcing_csp = r.headers().contains_key("content-security-policy");
+        let csp = r
+            .headers()
+            .get_all("content-security-policy")
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .map_err(|error| format!("Invalid Content-Security-Policy header: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let bytes = r
             .body_mut()
             .with_config()
@@ -139,7 +149,7 @@ pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result
         }
         return Ok(Response {
             cached: false,
-            enforcing_csp,
+            csp,
             url: url.into(),
             bytes,
             mime,
@@ -212,7 +222,7 @@ mod tests {
         let r = Response {
             bytes: v.into_owned().into(),
             cached: false,
-            enforcing_csp: false,
+            csp: Vec::new(),
             mime: "text/html; charset=windows-1251".into(),
             url: String::new(),
         };

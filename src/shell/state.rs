@@ -37,8 +37,8 @@ impl Theme {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
-    En,
     #[default]
+    En,
     Ru,
 }
 
@@ -89,7 +89,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
-            lang: Lang::Ru,
+            lang: Lang::En,
             engine: Engine::Google,
         }
     }

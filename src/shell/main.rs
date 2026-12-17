@@ -13,7 +13,9 @@ mod util;
 
 use std::{
     borrow::Cow,
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
     time::{Duration, Instant},
 };
 use tao::{
@@ -41,17 +43,22 @@ use wry::WebViewExtWindows;
 
 use state::{Bookmark, HistoryEntry, Lang, Profile, Theme, now_millis};
 
-/// Высота панели вкладок и адресной строки (логические пиксели).
+/// Начальная позиция WebView страницы, пока интерфейс не передал её точные границы.
 const TOOLBAR: f64 = 84.0;
 /// Дополнительная высота панели, пока открыто меню.
-const MENU_EXTRA: f64 = 190.0;
 /// Долгая загрузка считается зависшей только после разумного сетевого таймаута.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(35);
 /// Если активная страница не отвечает, её WebView заменяется внутренней страницей восстановления.
 const PONG_TIMEOUT: Duration = Duration::from_secs(12);
 const PONG_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_CATENGINE_FRAME: usize = 64 * 1024 * 1024;
 const INJECT: &str = include_str!("inject.js");
 const COMMON: &str = include_str!("ui/common.js");
+const PAGE_TRANSITION: &str = r#"
+(()=>{const enter=()=>{if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
+ document.documentElement?.animate?.([{opacity:0},{opacity:1}],{duration:190,easing:'ease-out'})};
+ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',enter,{once:true});else enter()})();
+"#;
 
 enum Ev {
     /// Сообщение от страницы: id вкладки (None — панель), URL отправителя, тело.
@@ -64,16 +71,127 @@ enum Ev {
     /// Признак жизни от страницы: JS ещё выполняется.
     Pong(u32),
     OpenTab(String),
+    CatEngineMessage(String),
+    CatEngineStopped(String),
     Quit,
     DlStart(String, PathBuf),
     DlDone(String, Option<PathBuf>, bool),
 }
 
+struct CatEngineHost {
+    child: Child,
+    input: ChildStdin,
+}
+
+impl CatEngineHost {
+    fn start(proxy: EventLoopProxy<Ev>) -> Result<Self, String> {
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        let path = current.with_file_name(if cfg!(windows) {
+            "MeowEngine.exe"
+        } else {
+            "MeowEngine"
+        });
+        if !path.is_file() {
+            return Err(format!("CatEngine companion executable not found: {}", path.display()));
+        }
+
+        let mut command = Command::new(&path);
+        command
+            .arg("--meow-engine-host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+
+        let mut child = command.spawn().map_err(|e| {
+            format!("Could not start CatEngine at {}: {e}", path.display())
+        })?;
+        let Some(input) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("CatEngine input pipe could not be opened".into());
+        };
+        let Some(output) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("CatEngine output pipe could not be opened".into());
+        };
+        let reader = std::thread::Builder::new()
+            .name("catengine-output".into())
+            .spawn(move || {
+                let mut output = BufReader::new(output);
+                loop {
+                    let mut line = Vec::new();
+                    let size = (&mut output)
+                        .take(MAX_CATENGINE_FRAME as u64 + 1)
+                        .read_until(b'\n', &mut line);
+                    match size {
+                        Ok(0) => break,
+                        Ok(size) if size <= MAX_CATENGINE_FRAME && line.ends_with(b"\n") => {
+                            let message = match String::from_utf8(line) {
+                                Ok(message) => message,
+                                Err(_) => {
+                                    let _ = proxy.send_event(Ev::CatEngineStopped(
+                                        "CatEngine returned invalid UTF-8".into(),
+                                    ));
+                                    break;
+                                }
+                            };
+                            if proxy.send_event(Ev::CatEngineMessage(message)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {
+                            let _ = proxy.send_event(Ev::CatEngineStopped(
+                                "CatEngine frame exceeded the 64 MiB limit".into(),
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            let _ = proxy.send_event(Ev::CatEngineStopped(format!(
+                                "Could not read CatEngine output: {error}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+                let _ = proxy.send_event(Ev::CatEngineStopped(
+                    "CatEngine process stopped".into(),
+                ));
+            });
+        if let Err(error) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Could not start CatEngine output reader: {error}"));
+        }
+        Ok(Self { child, input })
+    }
+
+    fn send(&mut self, message: &serde_json::Value) -> std::io::Result<()> {
+        serde_json::to_writer(&mut self.input, message)?;
+        self.input.write_all(b"\n")?;
+        self.input.flush()
+    }
+}
+
+impl Drop for CatEngineHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct Tab {
     id: u32,
+    ui_id: Option<u64>,
     view: WebView,
     title: String,
     url: String,
+    native_url: String,
     loading: bool,
     started: Option<Instant>,
     bytes: u64,
@@ -129,6 +247,19 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     }
 }
 
+fn is_web_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
+fn is_catengine_url(value: &str) -> bool {
+    (is_web_url(value) && matches!(util::navigation(value), Nav::Allow))
+        || matches!(
+            value.split('#').next(),
+            Some("meow://engine" | "meow://js")
+        )
+}
+
 /// Настройки и словари, доступные каждому WebView до загрузки страницы.
 fn prelude(profile: &Profile) -> String {
     let settings = serde_json::json!({
@@ -146,7 +277,33 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
     let (mime, body): (&str, Cow<'static, [u8]>) = match page {
         "toolbar" => (
             "text/html; charset=utf-8",
-            include_bytes!("ui/toolbar.html").as_slice().into(),
+            include_bytes!("../../frontend/web/index.html").as_slice().into(),
+        ),
+        "style.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../../frontend/web/style.css").as_slice().into(),
+        ),
+        "fonts/InterVariable.woff2" => (
+            "font/woff2",
+            include_bytes!("../../frontend/web/fonts/InterVariable.woff2")
+                .as_slice()
+                .into(),
+        ),
+        "app.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../frontend/web/app.js").as_slice().into(),
+        ),
+        "surface.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../../frontend/web/surface.js").as_slice().into(),
+        ),
+        "meow.png" => (
+            "image/png",
+            include_bytes!("../../frontend/web/meow.png").as_slice().into(),
+        ),
+        "guide.html" => (
+            "text/html; charset=utf-8",
+            include_bytes!("../../frontend/web/guide.html").as_slice().into(),
         ),
         "newtab" => (
             "text/html; charset=utf-8",
@@ -193,7 +350,7 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
         .header("Cache-Control", "no-store")
         .header(
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src meow: http://meow.localhost https: data:",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' meow: http://meow.localhost https: data:; object-src 'none'; base-uri 'none'",
         )
         .body(body)
         .expect("response")
@@ -303,7 +460,7 @@ fn raise_toolbar(toolbar: &WebView) {
 #[cfg(not(windows))]
 fn raise_toolbar(_toolbar: &WebView) {}
 
-/// Активная вкладка поднимается над остальными, но остаётся под панелью.
+/// Сайт перекрывает оболочку только в измеренной области содержимого.
 #[cfg(windows)]
 fn raise_page(view: &WebView) {
     unsafe {
@@ -331,6 +488,11 @@ struct App {
     tabs: Vec<Tab>,
     active: u32,
     next: u32,
+    content_bounds: (f64, f64, f64, f64),
+    active_remote: bool,
+    active_cat_engine: bool,
+    cat_engine_epoch: u64,
+    cat_engine: Option<CatEngineHost>,
     /// Последняя обычная страница перед переходом в разделы браузера (например, Закладки).
     last_content_tab: Option<u32>,
     downloads: Vec<Download>,
@@ -358,19 +520,78 @@ impl App {
         self.tabs.iter().any(|t| t.loading)
     }
 
-    /// Панель становится выше, только пока открыто меню.
-    fn toolbar_height(&self) -> f64 {
-        TOOLBAR + if self.menu_open { MENU_EXTRA } else { 0.0 }
-    }
-
     fn relayout(&self) {
         let (w, h) = self.host.size();
-        let top = self.toolbar_height();
-        let _ = self.toolbar.set_bounds(rect(0.0, 0.0, w, top));
+        let _ = self.toolbar.set_bounds(rect(0.0, 0.0, w, h));
+        let (x, y, width, height) = self.content_bounds;
         for t in &self.tabs {
-            let _ = t.view.set_bounds(rect(0.0, top, w, h - top));
+            let _ = t.view.set_bounds(rect(x, y, width.min(w - x), height.min(h - y)));
         }
+        self.raise_layers();
+    }
+
+    fn raise_layers(&self) {
         raise_toolbar(&self.toolbar);
+        if self.active_remote {
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active) {
+                raise_page(&tab.view);
+            }
+        }
+    }
+
+    fn set_content_bounds(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if ![x, y, width, height]
+            .into_iter()
+            .all(|value| value.is_finite())
+            || width < 1.0
+            || height < 1.0
+        {
+            return;
+        }
+        let (window_width, window_height) = self.host.size();
+        let x = x.clamp(0.0, window_width - 1.0);
+        let y = y.clamp(0.0, window_height - 1.0);
+        self.content_bounds = (
+            x,
+            y,
+            width.min(window_width - x),
+            height.min(window_height - y),
+        );
+        if self.active_cat_engine {
+            let (_, _, width, height) = self.content_bounds;
+            self.engine_command(
+                serde_json::json!({
+                    "type": "viewport",
+                    "width": width.round().clamp(1.0, 2560.0) as u32,
+                    "height": height.round().clamp(1.0, 1600.0) as u32,
+                }),
+                false,
+            );
+        }
+        self.relayout();
+    }
+
+    fn engine_command(&mut self, message: serde_json::Value, start: bool) {
+        if self.cat_engine.is_none() && start {
+            match CatEngineHost::start(self.proxy.clone()) {
+                Ok(engine) => self.cat_engine = Some(engine),
+                Err(error) => {
+                    self.note = Some(self.note_text("catEngineUnavailable", &error));
+                    self.push_state();
+                    return;
+                }
+            }
+        }
+        let result = match self.cat_engine.as_mut() {
+            Some(engine) => engine.send(&message),
+            None => return,
+        };
+        if let Err(error) = result {
+            self.cat_engine = None;
+            self.active_cat_engine = false;
+            self.note = Some(self.note_text("catEngineStopped", &error.to_string()));
+            self.push_state();
+        }
     }
 
     fn set_menu(&mut self, open: bool) {
@@ -384,18 +605,18 @@ impl App {
     /// Создать WebView для вкладки. Один и тот же код используется при открытии
     /// вкладки и при восстановлении зависшей страницы.
     fn make_view(&mut self, id: u32, url: &str) -> Option<WebView> {
-        let (w, h) = self.host.size();
-        let top = self.toolbar_height();
+        let (x, y, width, height) = self.content_bounds;
         let p = self.proxy.clone();
         let (p_title, p_load, p_win, p_nav, p_ipc) =
             (p.clone(), p.clone(), p.clone(), p.clone(), p);
         let script = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             prelude(&self.profile),
-            INJECT.replace("__BLOCKED__", &self.blocked)
+            INJECT.replace("__BLOCKED__", &self.blocked),
+            PAGE_TRANSITION,
         );
         let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
-            .with_bounds(rect(0.0, top, w, h - top))
+            .with_bounds(rect(x, y, width, height))
             .with_visible(false)
             .with_hotkeys_zoom(true)
             .with_initialization_script(script)
@@ -452,9 +673,11 @@ impl App {
         };
         self.tabs.push(Tab {
             id,
+            ui_id: None,
             view,
             title: String::new(),
             url: url.to_string(),
+            native_url: url.to_string(),
             loading: true,
             started: Some(Instant::now()),
             bytes: 0,
@@ -480,17 +703,169 @@ impl App {
             self.last_content_tab = Some(self.active);
         }
         self.active = id;
+        self.active_remote = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| is_web_url(&t.url));
         for t in &self.tabs {
-            let _ = t.view.set_visible(t.id == id);
+            let _ = t.view.set_visible(t.id == id && self.active_remote);
         }
-        if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+        if self.active_remote && let Some(t) = self.tabs.iter().find(|t| t.id == id) {
             let _ = t.view.focus();
-            raise_page(&t.view);
-            let _ = t.view.set_visible(true);
         }
-        raise_toolbar(&self.toolbar);
+        self.raise_layers();
         self.push_state();
         self.push_bookmarks();
+    }
+
+    fn add_ui_tab(&mut self, ui_id: u64) -> bool {
+        let id = self.next;
+        self.next += 1;
+        let Some(view) = self.make_view(id, "about:blank") else {
+            self.next = self.next.saturating_sub(1);
+            return false;
+        };
+        self.tabs.push(Tab {
+            id,
+            ui_id: Some(ui_id),
+            view,
+            title: String::new(),
+            url: "about:blank".into(),
+            native_url: "about:blank".into(),
+            loading: false,
+            started: None,
+            bytes: 0,
+            duration_ms: 0,
+            last_pong: Instant::now(),
+            restore_url: None,
+        });
+        true
+    }
+
+    fn sync_ui(&mut self, ui_id: u64, url: &str, live: &[u64], renderer: &str, epoch: u64) {
+        if live.is_empty() || live.len() > 512 || !live.contains(&ui_id) {
+            return;
+        }
+        let mut unique = live.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != live.len() {
+            return;
+        }
+
+        self.tabs
+            .retain(|tab| tab.ui_id.is_none_or(|id| live.contains(&id)));
+
+        for id in live {
+            if self.tabs.iter().any(|tab| tab.ui_id == Some(*id)) {
+                continue;
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.ui_id.is_none()) {
+                tab.ui_id = Some(*id);
+            } else if !self.add_ui_tab(*id) {
+                return;
+            }
+        }
+
+        self.tabs.sort_by_key(|tab| {
+            live.iter()
+                .position(|id| Some(*id) == tab.ui_id)
+                .unwrap_or(usize::MAX)
+        });
+        let Some(active_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.ui_id == Some(ui_id))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        self.active = active_id;
+        self.active_cat_engine = renderer == "catengine" && is_catengine_url(url);
+        self.cat_engine_epoch = epoch;
+        self.active_remote = !self.active_cat_engine
+            && renderer != "catengine"
+            && !url.is_empty()
+            && is_web_url(url)
+            && matches!(util::navigation(url), Nav::Allow);
+
+        if self.active_cat_engine {
+            if is_web_url(url) {
+                self.last_content_tab = Some(active_id);
+            }
+            if let Some(tab) = self.tab_mut(active_id) {
+                tab.url = url.to_owned();
+                tab.loading = true;
+                tab.started = Some(Instant::now());
+                tab.bytes = 0;
+                tab.duration_ms = 0;
+            }
+            self.engine_command(
+                serde_json::json!({
+                    "type": "show",
+                    "id": ui_id,
+                    "url": url,
+                    "live": live,
+                    "epoch": epoch,
+                }),
+                true,
+            );
+            let (_, _, width, height) = self.content_bounds;
+            self.engine_command(
+                serde_json::json!({
+                    "type": "viewport",
+                    "width": width.round().clamp(1.0, 2560.0) as u32,
+                    "height": height.round().clamp(1.0, 1600.0) as u32,
+                }),
+                false,
+            );
+        } else if self.active_remote {
+            self.last_content_tab = Some(active_id);
+            let Some(tab) = self.tab_mut(active_id) else {
+                return;
+            };
+            if tab.native_url != url {
+                tab.url = url.to_owned();
+                tab.native_url = url.to_owned();
+                tab.loading = true;
+                tab.started = Some(Instant::now());
+                tab.bytes = 0;
+                tab.duration_ms = 0;
+                tab.last_pong = Instant::now();
+                let _ = tab.view.load_url(url);
+            } else {
+                tab.url = url.to_owned();
+            }
+        } else if !url.is_empty() && renderer != "catengine" {
+            self.note = Some(self.note_text("addressBlocked", ""));
+        }
+
+        if !self.active_cat_engine && self.cat_engine.is_some() {
+            self.engine_command(
+                serde_json::json!({
+                    "type": "show",
+                    "id": ui_id,
+                    "url": "",
+                    "live": live,
+                    "epoch": epoch,
+                }),
+                false,
+            );
+        }
+
+        for tab in &self.tabs {
+            let _ = tab
+                .view
+                .set_visible(tab.id == active_id && self.active_remote);
+        }
+        if self.active_remote && let Some(tab) = self.tabs.iter().find(|t| t.id == active_id) {
+            let _ = tab.view.focus();
+        } else {
+            let _ = self.toolbar.focus();
+        }
+        self.relayout();
+        self.push_state();
     }
 
     fn close_tab(&mut self, id: u32) {
@@ -522,6 +897,7 @@ impl App {
         }
         if let Some(t) = self.tab_mut(id) {
             t.url = url;
+            t.native_url = t.url.clone();
             t.loading = true;
             t.started = Some(Instant::now());
             t.bytes = 0;
@@ -547,12 +923,6 @@ impl App {
             self.activate(id);
         } else {
             self.new_tab(&url, true);
-        }
-    }
-
-    fn eval_active(&self, js: &str) {
-        if let Some(t) = self.tabs.iter().find(|t| t.id == self.active) {
-            let _ = t.view.evaluate_script(js);
         }
     }
 
@@ -595,6 +965,7 @@ impl App {
         let t = &mut self.tabs[pos];
         t.id = new_id;
         t.url = url.to_string();
+        t.native_url = url.to_string();
         t.title = title;
         t.restore_url = restore_url;
         t.loading = true;
@@ -603,11 +974,12 @@ impl App {
         t.duration_ms = 0;
         t.last_pong = Instant::now();
         if active {
-            let _ = t.view.set_visible(true);
-            let _ = t.view.focus();
-            raise_page(&t.view);
+            let _ = t.view.set_visible(self.active_remote);
+            if self.active_remote {
+                let _ = t.view.focus();
+            }
         }
-        raise_toolbar(&self.toolbar);
+        self.raise_layers();
         self.push_state();
     }
 
@@ -702,21 +1074,19 @@ impl App {
             self.log(format!("load timeout [{id}]"));
             self.enter_recovery(id, "timeout");
         }
-        let dead = self
-            .tabs
-            .iter()
-            .find(|t| t.id == self.active && !t.loading && t.url != "about:blank")
-            .filter(|t| t.restore_url.is_none() && t.last_pong.elapsed() > PONG_TIMEOUT)
-            .map(|t| t.id);
+        let dead = self.active_remote.then(|| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == self.active && !t.loading && t.url != "about:blank")
+                .filter(|t| t.restore_url.is_none() && t.last_pong.elapsed() > PONG_TIMEOUT)
+                .map(|t| t.id)
+        }).flatten();
         if let Some(id) = dead {
             self.log(format!("page unresponsive [{id}]"));
             self.enter_recovery(id, "unresponsive");
             return;
         }
-        if let Some(t) = self.tabs.iter().find(|t| t.id == self.active) {
-            raise_page(&t.view);
-        }
-        raise_toolbar(&self.toolbar);
+        self.raise_layers();
     }
 
     /// Процент и скорость для полосы загрузки активной вкладки.
@@ -771,10 +1141,12 @@ impl App {
                     matches!(util::internal_page(&t.url), Some("newtab")) || t.url == "about:blank";
                 serde_json::json!({
                     "id": t.id,
+                    "uiId": t.ui_id,
                     "title": title,
                     "url": util::display(&t.url),
                     "loading": t.loading,
                     "empty": empty,
+                    "bookmarked": self.profile.bookmarks.iter().any(|b| b.url == t.url),
                     "pct": pct,
                     "speed": speed,
                 })
@@ -866,6 +1238,35 @@ impl App {
         self.push_state();
     }
 
+    fn toggle_bookmark(&mut self, tab_id: u32) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if util::internal_page(&tab.url).is_some() || tab.url == "about:blank" {
+            self.note = Some(self.note_text("bookmarkNoPage", ""));
+            self.push_state();
+            return;
+        }
+        let url = tab.url.clone();
+        if let Some(index) = self.profile.bookmarks.iter().position(|b| b.url == url) {
+            self.profile.bookmarks.remove(index);
+            self.note = Some(self.note_text("bookmarkRemoved", ""));
+        } else {
+            let title = if tab.title.trim().is_empty() {
+                util::display(&url)
+            } else {
+                tab.title.clone()
+            };
+            let id = self.profile.next_bookmark;
+            self.profile.next_bookmark = self.profile.next_bookmark.saturating_add(1);
+            self.profile.bookmarks.push(Bookmark { id, title, url });
+            self.note = Some(self.note_text("bookmarkAdded", ""));
+        }
+        self.profile.save();
+        self.push_bookmarks();
+        self.push_state();
+    }
+
     fn apply_settings(&mut self) {
         let json = serde_json::to_string(&self.profile.settings).unwrap_or_default();
         let js = format!("window.meowApplySettings&&window.meowApplySettings({json})");
@@ -922,6 +1323,8 @@ impl App {
             (Lang::En, "imported") => "Imported {0} bookmarks",
             (Lang::En, "importNone") => "No bookmarks found",
             (Lang::En, "importFailed") => "Import failed",
+            (Lang::En, "catEngineUnavailable") => "CatEngine unavailable: {0}",
+            (Lang::En, "catEngineStopped") => "CatEngine stopped: {0}",
             (Lang::Ru, "downloadStarted") => "Скачивание: {0}",
             (Lang::Ru, "downloaded") => "Скачано: {0}",
             (Lang::Ru, "downloadFailed") => "Не удалось скачать: {0}",
@@ -938,6 +1341,8 @@ impl App {
             (Lang::Ru, "imported") => "Импортировано закладок: {0}",
             (Lang::Ru, "importNone") => "Закладки не найдены",
             (Lang::Ru, "importFailed") => "Не удалось импортировать",
+            (Lang::Ru, "catEngineUnavailable") => "CatEngine недоступен: {0}",
+            (Lang::Ru, "catEngineStopped") => "CatEngine остановлен: {0}",
             _ => key,
         };
         raw.replace("{0}", arg)
@@ -1009,39 +1414,31 @@ impl App {
         });
     }
 
+    fn ui_command(&self, command: &str) {
+        let command = match command {
+            "newtab" => "new",
+            "closetab" => "close",
+            "focusaddr" => "address",
+            "nexttab" => "next",
+            "prevtab" => "previous",
+            other => other,
+        };
+        let value = serde_json::to_string(command).expect("command string");
+        let _ = self.toolbar.evaluate_script(&format!(
+            "window.meowBrowserCommand&&window.meowBrowserCommand({value})"
+        ));
+    }
+
     fn key(&mut self, cmd: &str) {
         match cmd {
-            "newtab" => {
-                self.set_menu(false);
-                self.new_tab(&util::internal("newtab"), true);
-                let _ = self.toolbar.focus();
-                let _ = self.toolbar.evaluate_script("focusAddr()");
-            }
-            "closetab" => self.close_tab(self.active),
-            "focusaddr" => {
-                let _ = self.toolbar.focus();
-                let _ = self.toolbar.evaluate_script("focusAddr()");
-            }
-            "reload" => self.reload_active(),
-            "back" => self.eval_active("history.back()"),
-            "forward" => self.eval_active("history.forward()"),
-            "nexttab" | "prevtab" => {
-                if let Some(pos) = self.tabs.iter().position(|t| t.id == self.active) {
-                    let n = self.tabs.len();
-                    let to = if cmd == "nexttab" {
-                        (pos + 1) % n
-                    } else {
-                        (pos + n - 1) % n
-                    };
-                    self.activate(self.tabs[to].id);
-                }
-            }
+            "newtab" | "closetab" | "focusaddr" | "reload" | "back" | "forward"
+            | "nexttab" | "prevtab" => self.ui_command(cmd),
             _ => {}
         }
     }
 
     fn ipc(&mut self, from: Option<u32>, uri: String, body: String) {
-        if body.len() > 4096 {
+        if body.len() > 16 * 1024 {
             return;
         }
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -1060,7 +1457,8 @@ impl App {
             "loc" => {
                 if let Some(id) = from {
                     if let Some(t) = self.tab_mut(id) {
-                        t.url = uri;
+                        t.url = uri.clone();
+                        t.native_url = uri;
                     }
                     self.push_state();
                 }
@@ -1088,6 +1486,58 @@ impl App {
             return;
         }
         let id_arg = msg["id"].as_u64().map(|v| v as u32);
+        if from.is_none() && cmd == "ui-show" {
+            let Some(ui_id) = msg["id"].as_u64() else {
+                return;
+            };
+            let Some(live) = msg["live"].as_array() else {
+                return;
+            };
+            let Some(live) = live.iter().map(serde_json::Value::as_u64).collect::<Option<Vec<_>>>()
+            else {
+                return;
+            };
+            if let Some(url) = msg["url"].as_str() {
+                self.sync_ui(
+                    ui_id,
+                    url,
+                    &live,
+                    msg["renderer"].as_str().unwrap_or("webview"),
+                    msg["epoch"].as_u64().unwrap_or(0),
+                );
+            }
+            return;
+        }
+        if from.is_none() && cmd == "engine-input" {
+            if !self.active_cat_engine {
+                return;
+            }
+            let Some(mut event) = msg["event"].as_object().cloned() else {
+                return;
+            };
+            if event.get("epoch").and_then(serde_json::Value::as_u64)
+                != Some(self.cat_engine_epoch)
+            {
+                return;
+            }
+            event.insert(
+                "type".into(),
+                serde_json::Value::String("input".into()),
+            );
+            self.engine_command(serde_json::Value::Object(event), false);
+            return;
+        }
+        if from.is_none() && cmd == "ui-bounds" {
+            if let (Some(x), Some(y), Some(width), Some(height)) = (
+                msg["x"].as_f64(),
+                msg["y"].as_f64(),
+                msg["width"].as_f64(),
+                msg["height"].as_f64(),
+            ) {
+                self.set_content_bounds(x, y, width, height);
+            }
+            return;
+        }
         match (from, cmd) {
             (None, "ready") => self.push_state(),
             (None, "win") => match msg["v"].as_str() {
@@ -1120,8 +1570,15 @@ impl App {
             (None, "go") => self.go(self.active, msg["text"].as_str().unwrap_or("")),
             (None, "back") => self.key("back"),
             (None, "forward") => self.key("forward"),
-            (None, "reload") => self.reload_active(),
+            (None, "reload") => {
+                if self.active_cat_engine {
+                    self.engine_command(serde_json::json!({"type": "reload"}), false);
+                } else {
+                    self.reload_active();
+                }
+            }
             (None, "stop") => self.stop_active(),
+            (None, "bm-toggle") => self.toggle_bookmark(self.active),
             (None, "menu") => {
                 if let Some(open) = msg["open"].as_bool() {
                     self.set_menu(open)
@@ -1189,6 +1646,70 @@ impl App {
     fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::Ipc(from, uri, body) => self.ipc(from, uri, body),
+            Ev::CatEngineMessage(line) => {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    self.note = Some(self.note_text("catEngineStopped", "invalid message"));
+                    self.push_state();
+                    return;
+                };
+                let mut changed = false;
+                let mut finished_tab = None;
+                if message["type"] == "frame" || message["type"] == "address" {
+                    if let Some(ui_id) = message["id"].as_u64()
+                        && let Some(tab) = self.tabs.iter_mut().find(|t| t.ui_id == Some(ui_id))
+                    {
+                        if let Some(url) = message["url"].as_str()
+                            && tab.url != url
+                        {
+                            tab.url = url.to_owned();
+                            changed = true;
+                        }
+                        if let Some(title) = message["title"].as_str()
+                            && tab.title != title
+                        {
+                            tab.title = title.to_owned();
+                            changed = true;
+                        }
+                        if let Some(loading) = message["loading"].as_bool()
+                            && tab.loading != loading
+                        {
+                            tab.loading = loading;
+                            if !loading {
+                                tab.started = None;
+                                finished_tab = Some(tab.id);
+                            }
+                            changed = true;
+                        }
+                    }
+                } else if message["type"] == "loading"
+                    && let Some(ui_id) = message["id"].as_u64()
+                    && let Some(tab) = self.tabs.iter_mut().find(|t| t.ui_id == Some(ui_id))
+                {
+                    if !tab.loading {
+                        tab.loading = true;
+                        tab.started = Some(Instant::now());
+                        changed = true;
+                    }
+                }
+                if let Some(id) = finished_tab {
+                    self.record_history(id);
+                }
+                if changed {
+                    self.push_state();
+                }
+                if let Ok(value) = serde_json::to_string(&message) {
+                    let _ = self.toolbar.evaluate_script(&format!(
+                        "window.meowEngineListener&&window.meowEngineListener({value})"
+                    ));
+                }
+            }
+            Ev::CatEngineStopped(error) => {
+                if self.cat_engine.take().is_some() && self.active_cat_engine {
+                    self.active_cat_engine = false;
+                    self.note = Some(self.note_text("catEngineStopped", &error));
+                    self.push_state();
+                }
+            }
             Ev::Title(id, title) => {
                 self.log(format!("title[{id}] = {title}"));
                 if let Some(t) = self.tab_mut(id) {
@@ -1200,6 +1721,7 @@ impl App {
                 let changed = self.tab_mut(id).is_some_and(|t| {
                     t.url != url && {
                         t.url = url;
+                        t.native_url = t.url.clone();
                         true
                     }
                 });
@@ -1241,7 +1763,12 @@ impl App {
                 }
             }
             Ev::Quit => {}
-            Ev::OpenTab(url) => self.new_tab(&url, true),
+            Ev::OpenTab(url) => {
+                let url = serde_json::to_string(&url).expect("URL string");
+                let _ = self.toolbar.evaluate_script(&format!(
+                    "window.meowOpenUrl&&window.meowOpenUrl({url})"
+                ));
+            }
             Ev::DlStart(url, path) => {
                 self.log(format!("download start {url} -> {}", path.display()));
                 let name = path
@@ -1290,11 +1817,18 @@ impl App {
 }
 
 fn icon() -> Option<Icon> {
-    let img = image::load_from_memory(include_bytes!("../../assets/meow.png"))
+    let source = image::load_from_memory(include_bytes!("../../assets/meow.png"))
         .ok()?
         .into_rgba8();
-    let (w, h) = img.dimensions();
-    Icon::from_rgba(img.into_raw(), w, h).ok()
+    let side = source.width().min(source.height());
+    let square = image::imageops::crop_imm(&source, 0, 0, side, side).to_image();
+    let resized = image::imageops::resize(
+        &square,
+        256,
+        256,
+        image::imageops::FilterType::Lanczos3,
+    );
+    Icon::from_rgba(resized.into_raw(), 256, 256).ok()
 }
 
 fn main() {
@@ -1332,16 +1866,42 @@ fn main() {
     let _ = std::fs::create_dir_all(&data);
     let profile = Profile::load();
     let mut ctx = WebContext::new(Some(data));
-    let (w, _) = host.size();
+    let (w, h) = host.size();
+    let start = std::env::args()
+        .nth(1)
+        .map(|a| util::resolve(&a, profile.settings.engine))
+        .unwrap_or_else(|| util::internal("newtab"));
+    let ui_start = util::internal_page(&start)
+        .map(|page| format!("meow://{page}"))
+        .unwrap_or_else(|| start.clone());
+    let desktop_init = format!(
+        r#"
+window.meowStartUrl={start};
+window.meowDesktop={{
+ windowsTitle:{windows_title},
+ caption:()=>{{}},
+ show:(id,url,live,epoch,renderer)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer}})),
+ viewport:(x,y,width,height)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-bounds",x,y,width,height}})),
+ input:event=>window.ipc.postMessage(JSON.stringify({{cmd:"engine-input",event}})),
+ resetEngine:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
+ reload:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
+ window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),
+ listen:fn=>{{window.meowEngineListener=fn}}
+}};
+"#,
+        start = serde_json::to_string(&ui_start).expect("start URL"),
+        windows_title = cfg!(windows),
+    );
 
     let toolbar_init = format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         prelude(&profile),
-        INJECT.replace("__BLOCKED__", "[]")
+        INJECT.replace("__BLOCKED__", "[]"),
+        desktop_init,
     );
     let p_ipc = proxy.clone();
     let toolbar_builder = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_bounds(rect(0.0, 0.0, w, TOOLBAR))
+        .with_bounds(rect(0.0, 0.0, w, h))
         .with_initialization_script(toolbar_init)
         .with_navigation_handler(|url| util::internal_page(&url).is_some())
         .with_ipc_handler(move |req| {
@@ -1353,11 +1913,6 @@ fn main() {
     set_native_theme(&toolbar, profile.settings.theme);
     raise_toolbar(&toolbar);
 
-    let start = std::env::args()
-        .nth(1)
-        .map(|a| util::resolve(&a, profile.settings.engine))
-        .unwrap_or_else(|| util::internal("newtab"));
-
     let mut app = App {
         host,
         ctx,
@@ -1366,6 +1921,11 @@ fn main() {
         tabs: Vec::new(),
         active: 0,
         next: 1,
+        content_bounds: (0.0, TOOLBAR, w, (h - TOOLBAR).max(1.0)),
+        active_remote: false,
+        active_cat_engine: false,
+        cat_engine_epoch: 0,
+        cat_engine: None,
         last_content_tab: None,
         downloads: Vec::new(),
         next_dl: 1,
@@ -1431,4 +1991,24 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serve;
+
+    #[test]
+    fn serves_catengine_surface_script() {
+        let response = serve("surface.js");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.headers().get("Content-Type").unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        assert!(
+            std::str::from_utf8(response.body())
+                .unwrap()
+                .contains("class MeowSurface")
+        );
+    }
 }

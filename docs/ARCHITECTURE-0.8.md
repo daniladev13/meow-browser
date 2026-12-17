@@ -1,6 +1,9 @@
 # MeowBrowser 0.8.0 — Electron shell + Meow Engine
 17 декабря 2026 · Meow Inc.
 
+Архивная документация. Electron-оболочка и её упаковочный скрипт удалены;
+текущая сборка описана в корневом `README.md`.
+
 ## Запуск
 Полностью распакуйте Windows x64 ZIP и запустите **Meow.exe**. Не запускайте
 внутренние исполняемые файлы отдельно. Не удаляйте папку resources. В адресной
@@ -38,18 +41,8 @@
   расхода памяти и FPS на реальной Windows ещё нужен.
 
 ## Сборка
-Rust 1.100.1 (или совместимый, Cargo.lock), Node.js, Electron 45.7.0.
-Из корня проекта:
-```powershell
-cargo build --locked --release --no-default-features --bin MeowEngine --bin MeowJsWorker --target x86_64-pc-windows-msvc
-cd frontend
-npm ci
-node package-win.cjs node_modules/electron/dist ../target/x86_64-pc-windows-msvc/release
-```
-Кросс-сборка GNU аналогична с x86_64-pc-windows-gnu и LLVM-MinGW, путь к
-распакованному Electron Windows x64 передаётся первым аргументом. Для GUI-отладки
-старый native-ui остаётся опциональным; он не поставляется как основной клиент.
-WebView2 и веб-демо — наследуемые примеры, не основная сборка 0.8.
+Инструкции по упаковке Electron из этого релиза больше не поддерживаются.
+Для текущего приложения см. корневой `README.md`.
 
 ## Проверки и ограничения
 - Кросс-сборка Windows GNU x64 выполнена. PE импорты двух Rust EXE проверены:

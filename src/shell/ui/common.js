@@ -43,7 +43,7 @@ const dict={
   sessionsSaved:'Сессии и входы на сайтах сохраняются в профиле браузера'
  }
 };
-const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.1.0'};
+const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.11.0'};
 window.M=(key,...args)=>{
  const table=dict[(window.meowSettings||initial).lang]||dict.en;
  let s=table[key]??dict.en[key]??key;

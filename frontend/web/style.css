@@ -1,6 +1,7 @@
-:root{--paper:#fff;--ink:#191919;--muted:#74777a;--edge:#e8e8e8;--ice:#eff5ff;--unit:clamp(1px,.107527vw,1.6px);font-size:var(--unit)}
+@font-face{font-family:Inter;src:url("fonts/InterVariable.woff2") format("woff2");font-style:normal;font-weight:100 900;font-display:swap}
+:root{--paper:#fff;--ink:#191919;--muted:#74777a;--edge:#e8e8e8;--ice:#eff5ff;--unit:clamp(1px,.107527vw,1.6px);font-size:var(--unit);font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
 *{box-sizing:border-box}
-body{margin:0;color:var(--ink);font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;background:radial-gradient(ellipse at 5% 58%,#d8ebff,transparent 58%),linear-gradient(120deg,#eaf0ff,#def6fc 42%,#fafcfc 74%,#dff6fc);height:100dvh;overflow:hidden}
+body{margin:0;color:var(--ink);font:14px Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;background:radial-gradient(ellipse at 5% 58%,#d8ebff,transparent 58%),linear-gradient(120deg,#eaf0ff,#def6fc 42%,#fafcfc 74%,#dff6fc);height:100dvh;overflow:hidden}
 button,a,input{font:inherit;color:inherit;background:none;border:0;padding:0;text-decoration:none}
 button,a{cursor:pointer;border-radius:6px}
 button{display:grid;place-items:center;flex:none}
@@ -20,7 +21,6 @@ header{height:29rem;background:linear-gradient(110deg,#e4ebf5,#e1ecf9 58%,#e5ecf
 .tab img{width:11rem}
 .tab .remove{opacity:0}.tab:hover .remove,.remove:focus-visible{opacity:1}
 header>button,nav>button{width:21rem;height:21rem;color:#63686e}
-#profile{margin-left:auto;font-size:11rem}#profile span{background:#fae8d7;border-radius:50%;overflow:hidden}
 nav{height:28rem;padding:0 5rem;color:var(--muted);box-shadow:0 1px 5px #0000000d}
 #addr{width:0;flex:1;padding-left:9rem;font-size:10rem}
 section{position:absolute;top:calc(50dvh - 7rem);left:50%;transform:translateX(-50%);width:min(513rem,94%)}
@@ -69,7 +69,7 @@ header>button,nav>button{color:var(--ink);opacity:.83}
 nav{height:50px;gap:3px;padding:0 11px;position:relative;z-index:3;box-shadow:0 1px 0 var(--line),0 3px 7px #00000003}
 nav>button,.mini{width:32px;height:32px;border-radius:9px}
 nav svg,.mini svg,.popup svg,.rail svg,.jump svg,.entry svg,.primary svg,.soft svg{width:17px;height:17px}
-#profile{margin:0;font-size:14px}#profile svg,.quick .mini svg{stroke-width:3.4}
+.quick .mini svg{stroke-width:3.4}
 #omni{min-width:0;flex:1;display:flex;align-items:center;background:var(--panel);border-radius:18px;padding:0 4px;height:35px;border:1px solid transparent;position:relative;margin:0 5px}
 
 #omni>button{width:28px;height:28px;border-radius:50%}
@@ -105,6 +105,7 @@ section,.full section{top:44%;width:min(720px,84%);max-height:56%;overflow:visib
 .youtube{background:#ff0033;color:white;line-height:17px;font-size:9px;width:24px;border-radius:5px}
 .wiki{font:25px Georgia,serif}
 #menu{width:min(276px,95%);z-index:8;right:auto;max-height:calc(100% - 12px);overflow:auto;box-shadow:var(--shadow)}
+#menu .menu-label{display:block;padding:9px 10px 5px;color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.04em}
 #menu>*,.rail button,.jump,.entry,.soft,.primary,.message button{display:flex;align-items:center;gap:12px;text-align:left;border-radius:10px;padding:12px}
 #menu button,.rail button,.jump{width:100%}
 #menu hr{border:0;border-top:1px solid var(--line);margin:5px;padding:0}
@@ -175,8 +176,6 @@ header{gap:4rem}
 .tab svg,nav svg{width:12rem;height:12rem}
 header>button,nav>button{width:21rem;height:21rem;color:#63686e;opacity:1}
 .dark header>button,.dark nav>button{color:var(--muted)}
-#profile{margin-left:auto;font-size:11rem}
-#tablist:not([hidden])+#profile{margin-left:0}
 nav{height:max(38px,28rem);padding:0 5rem;gap:0;box-shadow:0 1px 5px #0000000d}
 #omni{
  height:clamp(30px,23rem,38px);border-radius:12rem;margin:0 5rem;padding:0 4rem;
@@ -213,6 +212,8 @@ nav{height:max(38px,28rem);padding:0 5rem;gap:0;box-shadow:0 1px 5px #0000000d}
 #addr{font-size:clamp(13px,10rem,16px);padding:0 6rem;color:var(--ink);min-width:0}
 #omni>button{height:18rem;width:18rem}
 #omni>button svg{width:11rem;height:11rem}
+#info img{width:14px;height:14px;object-fit:contain;filter:grayscale(1) brightness(0)}
+.dark #info img{filter:grayscale(1) brightness(0) invert(1)}
 section{top:calc(50dvh - 7rem);width:min(513rem,94%);max-height:none}
 .full section{top:50dvh}
 #logo{width:33rem;bottom:calc(100% + 29rem)}
@@ -271,7 +272,7 @@ nav{background:var(--paper)}
 .tab .remove:hover:not(:disabled){opacity:1;background:var(--hover)}
 .tab img{height:15rem;width:13rem;object-fit:contain}
 #logo{height:65rem;width:auto;bottom:calc(100% + 21rem)}
-#add,#tablist,#profile{position:relative;z-index:2}
+#add,#tablist,#more{position:relative;z-index:2}
 #add{border-radius:50%}
 #list .row,#matches .row{transition:none}
 .still button:active:not(#restore){transform:none!important}
@@ -302,24 +303,22 @@ header,.dark header,.embedded header{
  height:46px;padding:0 0 0 12px;gap:0;background:var(--caption);user-select:none;
 }
 .native-title header{
- padding-right:max(138px,calc(100vw - env(titlebar-area-width, 100vw)));
  -webkit-app-region:drag;app-region:drag
 }
 header button,#tabs{app-region:no-drag;-webkit-app-region:no-drag}
 #dragSpace{flex:1 0 44px;height:100%}
 #caption{display:flex;height:100%;align-items:stretch;margin-left:8px;flex:none}
-.embedded #caption{display:none}
 #caption button{width:46px;border-radius:0;color:var(--ink);transform:none}
 #caption svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1}
 #caption #red:hover{background:#c42b1c;color:white}
 #caption #red:active{background:#a12519;color:white}
 #caption .restore,.full #caption .max{display:none}
 .full #caption .restore{display:block}
-#profile,#tablist,#tablist:not([hidden])+#profile,#add{
+#tablist,#add{
  flex:none;width:32px;height:32px;margin:4px 1px 0;border-radius:8px;color:var(--ink)
 }
-#profile,#tablist:not([hidden])+#profile{margin-right:7px}
-#profile svg{width:20px;height:20px;stroke-width:1.55}
+#book,#more{flex:none;width:32px;height:32px;margin:0 1px;border-radius:8px;color:var(--ink)}
+#book svg,#more svg{width:16px;height:16px}
 #tablist svg,#add svg{width:17px;height:17px}
 #tabs,.embedded #tabs{
  --join:8px;position:relative;min-width:0;max-width:none;
@@ -335,7 +334,7 @@ header button,#tabs{app-region:no-drag;-webkit-app-region:no-drag}
 #tabs .tab:not(.active):not(:has(+ .active)):not(:last-child):after{right:-3px;top:10px;height:18px}
 #tabs .tab-title{
  height:100%;padding:0 10px 0 14px;gap:9px;overflow:hidden;white-space:nowrap;
- justify-content:flex-start;font:400 13px "Segoe UI",system-ui,sans-serif;color:var(--ink)
+ justify-content:flex-start;font:400 13px Inter,system-ui,sans-serif;color:var(--ink)
 }
 #tabs .tab-title img{width:17px;height:21px;flex:none}
 #tabs .tab-title svg{width:16px;height:16px}
@@ -352,7 +351,35 @@ header button,#tabs{app-region:no-drag;-webkit-app-region:no-drag}
  #tabs .tab-title span{display:none}
 }
 @media(max-width:760px){
- #caption{display:none}#dragSpace{flex-basis:12px}header,.embedded header{padding-left:2px}
+ #dragSpace{flex-basis:12px}header,.embedded header{padding-left:2px}
 }
 
-.engine-surface{display:block;width:100%;height:100%;background:#fff;outline:none;touch-action:none;user-select:none}.embedded #page.remote{overflow:hidden;position:relative;padding:0}.engine-loading{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);pointer-events:none;background:var(--paper);font-size:14px}
+.engine-surface{display:block;width:100%;height:100%;background:#fff;outline:none;touch-action:none;user-select:none;transition:opacity 180ms ease}.embedded #page.remote{overflow:hidden;position:relative;padding:0}.engine-loading{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);pointer-events:none;background:var(--paper);font-size:14px}
+.internal-link{color:#4d765d}
+.internal-link svg{color:#4d765d}
+.dark .internal-link,.dark .internal-link svg{color:#9bc9a9}
+.tab.internal span{color:#588168}
+.dark .tab.internal span{color:#9bc9a9}
+.rail-brand{display:flex;align-items:center;gap:10px;padding:8px 12px 20px;font-size:15px;font-weight:600}
+.rail-brand img{width:24px;height:24px;filter:grayscale(1) brightness(0)}
+#page.page-enter{animation:page-enter 220ms cubic-bezier(.2,.75,.25,1) both}
+@keyframes page-enter{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){#page.page-enter{animation:none}}
+.rail .rail-icon{width:18px;height:18px;flex:0 0 18px;object-fit:contain;filter:grayscale(1) brightness(0)}
+.dark .rail .rail-icon{filter:grayscale(1) brightness(0) invert(1)}
+
+.about-page{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:32px 16px}
+.about-logo{width:76px;height:76px;object-fit:contain}
+.about-page h1{margin:18px 0 0;font-size:30px;font-weight:550;letter-spacing:-.04em}
+.about-build{margin:10px 0 22px;color:var(--muted);font-size:14px}
+.about-guide{min-height:42px;padding:10px 16px}
+#page.guide-page{display:flex;flex-direction:column;gap:14px;padding:20px 24px;overflow:hidden;background:var(--paper)}
+.guide-top{display:flex;align-items:center;gap:16px;flex:none}
+.guide-top h1{font-size:22px}
+.guide-frame{width:100%;height:100%;min-height:0;flex:1;border:1px solid var(--edge);border-radius:16px;background:var(--paper)}
+@media(max-width:760px){
+ .about-logo{width:68px;height:68px}
+ .about-page h1{font-size:27px}
+ #page.guide-page{padding:14px;gap:10px}
+ .guide-top{gap:10px}.guide-top h1{font-size:19px}
+}

@@ -1,5 +1,9 @@
 # MeowBrowser 0.11.0 — layout and static graphics
 
+> These notes and test results describe the legacy in-house renderer. The
+> default `MeowBrowser` uses the operating system's WebView; see
+> [ARCHITECTURE.md](ARCHITECTURE.md).
+
 This release adds an initial, bounded implementation of the CSS layout and
 graphics work tracked in `TODO.md`. It is not a claim of full CSS or SVG
 conformance.
@@ -52,7 +56,11 @@ conformance.
 - Web fonts are not downloaded or loaded. Serif and named system fonts fall
   back to the bundled proportional face.
 - Full CSS positioning and stacking-context behavior remain future work.
-  External JavaScript stays disabled by the existing security policy.
+  CatEngine now executes bounded inline scripts automatically in its isolated
+  QuickJS worker when every enforcing CSP policy allows the individual script
+  (including matching nonce policies). External `src` scripts, modules, and
+  network APIs remain unsupported; use the default WebView for full browser
+  JavaScript compatibility.
 
 ## Validation
 

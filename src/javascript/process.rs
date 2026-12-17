@@ -143,9 +143,12 @@ impl Job {
         let mut queued_click = None;
         let mut timer: Option<Instant> = None;
         let mut deadline = Instant::now() + Duration::from_secs(3);
-        requests
-            .send((route, START, self.source.html.as_bytes().to_vec()))
-            .map_err(|_| FAIL)?;
+        let source = WorkerSource {
+            html: self.source.html.clone(),
+            csp: self.source.csp.clone(),
+        };
+        let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;
+        requests.send((route, START, body)).map_err(|_| FAIL)?;
         loop {
             // No wakeups just to advance background timers. One request per
             // session can be in flight; an interactive click takes priority.
