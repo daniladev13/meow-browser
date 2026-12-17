@@ -22,9 +22,11 @@ trusted local examples only.
 - `frontend/` — Electron desktop interface and Windows packaging scripts.
 - `fixtures/` — local demonstration pages.
 - `assets/` — images used by the application.
-- `COMPATIBILITY-0.11.md` — current renderer support and known limitations.
-- `SECURITY.md` — security model and remaining gaps.
-- `TODO.md` — planned work.
+- `docs/` — architecture, compatibility, security, and project planning
+  documents.
+- `docs/COMPATIBILITY-0.11.md` — current renderer support and known limitations.
+- `docs/SECURITY.md` — security model and remaining gaps.
+- `docs/TODO.md` — planned work.
 
 ## Requirements
 
@@ -74,7 +76,7 @@ npm run test:engine
 ```
 
 The full engine suite currently has known failing regression tests. See
-`COMPATIBILITY-0.11.md` for the latest test status.
+`docs/COMPATIBILITY-0.11.md` for the latest test status.
 
 ## License
 
