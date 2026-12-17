@@ -1,13 +1,15 @@
 [package]
 name = "MeowBrowser"
-version = "0.11.0"
+version = "0.1.0"
 edition = "2024"
 description = "Лёгкий браузер на Rust со своим движком"
 license = "GPL-3.0-only"
 
 [features]
-default = ["native-ui"]
+default = ["webview"]
 native-ui = ["dep:eframe"]
+# Основной браузер: окно tao + системный WebView (wry). Полная совместимость с вебом.
+webview = ["dep:tao", "dep:wry", "dep:dirs"]
 
 [dependencies]
 # Окно + UI (адресная строка, кнопки). Бэкенд glow = OpenGL, лёгкий по памяти.
@@ -24,6 +26,9 @@ httpdate = "1.0"
 rquickjs = "0.11"
 serde_json = "1"
 serde = {version="1",features=["derive"]}
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }
+dirs = { version = "7", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
@@ -36,13 +41,21 @@ panic = "abort"
 strip = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Security","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Pipes"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation","Win32_Graphics_Dwm","Win32_Security","Win32_System_JobObjects","Win32_System_Threading","Win32_System_Pipes","Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os="linux")'.dependencies]
 libc = "0.2"
+gtk = "0.19"
 
+# Основной браузер (системный WebView).
 [[bin]]
 name = "MeowBrowser"
+path = "src/shell/main.rs"
+required-features = ["webview"]
+
+# Старый интерфейс на egui + собственный движок (оставлен как резерв).
+[[bin]]
+name = "MeowLegacy"
 path = "src/main.rs"
 required-features = ["native-ui"]
 test = false

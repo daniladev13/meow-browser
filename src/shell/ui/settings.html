@@ -1,0 +1,52 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-i18n="settingsTitle">Settings</title>
+<style>
+:root{color-scheme:light;--bg:#f4f7fc;--ink:#1a1c20;--muted:#6a717e;--card:#fff;--line:#dbe1ec;--accent:#2a6ad1}
+:root[data-theme=dark]{color-scheme:dark;--bg:#171a20;--ink:#eceef3;--muted:#9aa3b2;--card:#232832;--line:#343a46;--accent:#8db6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:640px;margin:0 auto;padding:28px 20px 60px}
+header{display:flex;align-items:center;gap:10px;margin-bottom:22px}h1{margin:0;font-size:22px;flex:1}
+button,select{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
+button:hover,select:hover{border-color:var(--accent);color:var(--accent)}
+select{background:var(--card);min-width:150px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:12px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px 0}
+.row+.row{border-top:1px solid var(--line)}
+.row label{font-weight:600}
+.hint{color:var(--muted);font-size:12px;margin-top:10px;line-height:1.5}
+.imports{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+</style>
+<body><main>
+<header><h1 data-i18n="settingsTitle">Settings</h1><button id="new-tab" data-i18n="newTabShort">New tab</button></header>
+<div class="card">
+ <div class="row"><label for="theme" data-i18n="theme">Theme</label><select id="theme"><option value="light" data-i18n="light">Light</option><option value="dark" data-i18n="dark">Dark</option></select></div>
+ <div class="row"><label for="lang" data-i18n="language">Language</label><select id="lang"><option value="en" data-i18n="english">English</option><option value="ru" data-i18n="russian">Русский</option></select></div>
+ <div class="row"><label for="engine" data-i18n="searchEngine">Search engine</label><select id="engine"><option value="google" data-i18n="google">Google</option><option value="duckduckgo" data-i18n="duckduckgo">DuckDuckGo</option></select></div>
+ <div class="hint" data-i18n="autoSaved">Changes are saved automatically</div>
+</div>
+<div class="card">
+ <div class="row"><label data-i18n="importTitle">Import bookmarks</label></div>
+ <div class="imports">
+  <button data-import="chrome" data-i18n="importChrome">From Chrome</button>
+  <button data-import="brave" data-i18n="importBrave">From Brave</button>
+  <button data-import="firefox" data-i18n="importFirefox">From Firefox</button>
+ </div>
+ <div class="hint" data-i18n="sessionsSaved">Website sessions and logins are saved in the browser profile</div>
+</div>
+<div class="card"><div class="row"><label data-i18n="version">Version</label><span id="version">0.1.0</span></div></div>
+</main>
+<script>
+const $=id=>document.getElementById(id),send=o=>window.ipc.postMessage(JSON.stringify(o));
+function sync(){
+ const s=window.meowSettings||{};
+ for(const key of ['theme','lang','engine'])if(s[key])$(key).value=s[key];
+ $('version').textContent=s.version||'0.1.0';
+}
+function change(){
+ send({cmd:'settings',theme:$('theme').value,lang:$('lang').value,engine:$('engine').value});
+}
+for(const key of ['theme','lang','engine'])$(key).onchange=change;
+document.querySelectorAll('[data-import]').forEach(b=>b.onclick=()=>send({cmd:'import',from:b.dataset.import}));
+$('new-tab').onclick=()=>send({cmd:'new'});
+window.addEventListener('meow-settings',sync);
+sync();
+</script>

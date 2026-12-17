@@ -1,0 +1,39 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-i18n="bookmarksTitle">Bookmarks</title>
+<style>
+:root{color-scheme:light;--bg:#f4f7fc;--ink:#1a1c20;--muted:#6a717e;--card:#fff;--line:#dbe1ec;--accent:#2a6ad1}
+:root[data-theme=dark]{color-scheme:dark;--bg:#171a20;--ink:#eceef3;--muted:#9aa3b2;--card:#232832;--line:#343a46;--accent:#8db6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 20px}
+header{display:flex;align-items:center;gap:10px;margin-bottom:18px}h1{margin:0;font-size:22px;flex:1}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer}button:hover{border-color:var(--accent);color:var(--accent)}button:disabled{opacity:.45;cursor:default}
+.hint{color:var(--muted);font-size:12px;margin:-8px 0 14px}
+.item{display:flex;align-items:center;gap:14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:11px 14px;margin-bottom:8px}
+.info{flex:1;min-width:0;cursor:pointer}.name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.empty{color:var(--muted);text-align:center;padding:60px 0}
+</style>
+<body><main><header><h1 data-i18n="bookmarksTitle">Bookmarks</h1><button id="new-tab" data-i18n="newTabShort">New tab</button><button id="add-current" data-i18n="addCurrentBookmark">Добавить текущую страницу</button></header><div class="hint" id="context-hint">Закладки доступны только здесь: Меню → Закладки.</div><div id="list"></div></main>
+<script>
+const send=o=>window.ipc.postMessage(JSON.stringify(o));
+let items=[],currentPage=null;
+window.meowBookmarks=data=>{items=Array.isArray(data)?data:(data.items||[]);currentPage=Array.isArray(data)?null:data.currentPage||null;render()};
+function render(){
+ const root=document.getElementById('list');root.textContent='';
+ const add=document.getElementById('add-current');add.disabled=!currentPage;
+ document.getElementById('context-hint').textContent=currentPage?M('bookmarkCurrentPage',currentPage.title||currentPage.url):M('bookmarkOpenPage');
+ if(!items.length){const d=document.createElement('div');d.className='empty';d.textContent=M('emptyBookmarks');root.append(d);return}
+ for(const it of items){
+  const row=document.createElement('div');row.className='item';
+  const info=document.createElement('div');info.className='info';info.title=it.url;
+  const n=document.createElement('div');n.className='name';n.textContent=it.title||it.url;
+  const s=document.createElement('div');s.className='sub';s.textContent=it.url;
+  info.append(n,s);info.onclick=()=>send({cmd:'go',text:it.url});
+  const b=document.createElement('button');b.textContent=M('remove');b.onclick=()=>send({cmd:'bm-remove',id:it.id});
+  row.append(info,b);root.append(row);
+ }
+}
+document.getElementById('new-tab').onclick=()=>send({cmd:'new'});
+document.getElementById('add-current').onclick=()=>send({cmd:'bm-add-current'});
+window.addEventListener('meow-settings',render);
+send({cmd:'bm-list'});
+</script>

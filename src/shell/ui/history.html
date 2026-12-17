@@ -1,0 +1,40 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title data-i18n="historyTitle">History</title>
+<style>
+:root{color-scheme:light;--bg:#f4f7fc;--ink:#1a1c20;--muted:#6a717e;--card:#fff;--line:#dbe1ec;--accent:#2a6ad1}
+:root[data-theme=dark]{color-scheme:dark;--bg:#171a20;--ink:#eceef3;--muted:#9aa3b2;--card:#232832;--line:#343a46;--accent:#8db6ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 20px}
+header{display:flex;align-items:center;gap:10px;margin-bottom:18px}h1{margin:0;font-size:22px;flex:1}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}button:hover{border-color:var(--accent);color:var(--accent)}
+.item{display:flex;align-items:center;gap:14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:11px 14px;margin-bottom:8px;cursor:pointer}
+.item:hover{border-color:var(--accent)}
+.info{flex:1;min-width:0}.name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub,.at{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.at{flex:none;margin:0}.empty{color:var(--muted);text-align:center;padding:60px 0}
+</style>
+<body><main><header><h1 data-i18n="historyTitle">History</h1><button id="new-tab" data-i18n="newTabShort">New tab</button><button id="clear" data-i18n="clearHistory">Clear history</button></header><div id="list"></div></main>
+<script>
+const send=o=>window.ipc.postMessage(JSON.stringify(o));
+let items=[];
+function when(ms){
+ try{return new Date(ms).toLocaleString((window.meowSettings||{}).lang==='ru'?'ru-RU':'en-US',{dateStyle:'medium',timeStyle:'short'})}catch(e){return new Date(ms).toLocaleString()}
+}
+window.meowHistory=list=>{items=list;render()};
+function render(){
+ const root=document.getElementById('list');root.textContent='';
+ if(!items.length){const d=document.createElement('div');d.className='empty';d.textContent=M('emptyHistory');root.append(d);return}
+ for(const it of items.slice().reverse()){
+  const row=document.createElement('div');row.className='item';row.title=it.url;
+  const info=document.createElement('div');info.className='info';
+  const n=document.createElement('div');n.className='name';n.textContent=it.title||M('noTitle');
+  const s=document.createElement('div');s.className='sub';s.textContent=it.url;
+  info.append(n,s);
+  const at=document.createElement('div');at.className='at';at.textContent=when(it.at);
+  row.append(info,at);row.onclick=()=>send({cmd:'go',text:it.url});root.append(row);
+ }
+}
+document.getElementById('clear').onclick=()=>send({cmd:'hist-clear'});
+document.getElementById('new-tab').onclick=()=>send({cmd:'new'});
+window.addEventListener('meow-settings',render);
+send({cmd:'hist-list'});
+</script>

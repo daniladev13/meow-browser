@@ -1,0 +1,22 @@
+<!doctype html><html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meow · восстановление</title>
+<style>
+:root{color-scheme:light;--bg:#f4f7fc;--ink:#27364b;--muted:#68778b;--card:#fff;--line:#dbe3ef;--blue:#eaf2ff;--accent:#4779bd}
+:root[data-theme=dark]{color-scheme:dark;--bg:#171c25;--ink:#e7edf7;--muted:#a5b0c1;--card:#232d3b;--line:#354153;--blue:#23344d;--accent:#8ebaff}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:20px}
+main{width:min(620px,100%);background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 8px 30px #1b355314}
+h1{font-size:22px;font-weight:600;margin:0 0 8px}p{color:var(--muted);margin:7px 0}#url{display:block;overflow-wrap:anywhere;background:var(--blue);padding:10px;border-radius:8px;margin:14px 0;color:var(--muted);font-size:12px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}button{font:inherit;border:1px solid var(--line);border-radius:9px;padding:9px 14px;background:var(--card);color:var(--ink);cursor:pointer}button.primary{background:var(--accent);border-color:var(--accent);color:white}button:hover{border-color:var(--accent)}
+</style></head><body><main>
+<h1 data-i18n="pageUnresponsiveTitle">Эта страница перестала отвечать</h1>
+<p data-i18n="pageIsolated">Meow заменил зависшую страницу экраном восстановления. Остальные вкладки и меню должны оставаться доступными.</p>
+<p data-i18n="pageRestoreInstruction">Можно повторить загрузку исходного адреса или закрыть эту вкладку.</p>
+<strong id="page-title"></strong><code id="url"></code>
+<div class="actions"><button class="primary" id="retry" data-i18n="retryPage">Повторить загрузку</button><button id="close" data-i18n="closeCurrentTab">Закрыть вкладку</button><button id="new" data-i18n="newTabShort">Новая вкладка</button></div>
+</main><script>
+const send=o=>{try{window.ipc.postMessage(JSON.stringify(o))}catch(_){}};
+const params=new URLSearchParams(location.search);document.getElementById('page-title').textContent=params.get('title')||'';document.getElementById('url').textContent=params.get('url')||'Адрес не сохранён';
+document.getElementById('retry').onclick=()=>send({cmd:'recovery-retry'});
+document.getElementById('close').onclick=()=>send({cmd:'recovery-close'});
+document.getElementById('new').onclick=()=>send({cmd:'new'});
+</script></body></html>

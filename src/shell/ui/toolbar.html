@@ -1,0 +1,131 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Meow</title>
+<style>
+:root{color-scheme:light;--bg:#eef2f8;--tab:#f8fafd;--card:#fff;--ink:#1a1c20;--muted:#606978;--line:#d3dbe7;--hover:#0000000d;--accent:#2a6ad1;--field:#fff;--shadow:0 8px 28px #1c2b4a22}
+:root[data-theme=dark]{color-scheme:dark;--bg:#1d2129;--tab:#2b303a;--card:#232832;--ink:#eceef3;--muted:#9aa3b2;--line:#3a404c;--hover:#ffffff14;--accent:#8db6ff;--field:#14171d;--shadow:0 8px 28px #0008}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;user-select:none;-webkit-user-select:none}
+body{position:relative;background:var(--bg);color:var(--ink);font:13px system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;border-radius:8px;display:grid;place-items:center;transition:background .18s ease,color .18s ease,border-color .18s ease,transform .12s ease,box-shadow .18s ease}
+button:hover:not(:disabled){background:var(--hover)}button:active:not(:disabled){transform:scale(.93)}button:disabled{opacity:.4;cursor:default}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;display:block}
+#tabs{display:flex;align-items:flex-end;height:38px;padding:5px 0 0 8px;gap:2px}
+#list{display:flex;gap:3px;min-width:0;overflow:hidden;align-items:flex-end}
+.tab{display:flex;align-items:center;gap:6px;height:33px;padding:0 4px 0 9px;width:210px;min-width:64px;flex:0 1 210px;border-radius:10px 10px 0 0;cursor:default;position:relative;color:var(--muted);transition:background .2s ease,color .2s ease,box-shadow .2s ease}
+.tab:hover{background:var(--hover)}
+.tab.on{background:var(--tab);color:var(--ink);box-shadow:inset 0 2px 0 var(--accent)}
+.tab .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab .x{width:22px;height:22px;flex:none;opacity:0;transition:opacity .16s ease,background .16s ease}.tab:hover .x,.tab.on .x{opacity:.65}.tab .x:hover{opacity:1}
+.tab .x svg{width:12px;height:12px}
+.tab .fav{width:15px;height:15px;flex:none;border-radius:3px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;border:2px solid var(--accent);border-right-color:transparent;animation:s .7s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+#add{width:28px;height:28px;margin:0 0 3px 4px;flex:none}
+#winbar{display:flex;align-items:center;gap:1px;margin-left:auto;height:33px;padding-left:8px}
+#winbar button{width:40px;height:100%;border-radius:0;color:var(--muted)}
+#winbar button svg{width:14px;height:14px}
+#winbar button:hover{background:var(--hover)}#win-close:hover{background:#e81123;color:#fff}
+#nav{display:flex;align-items:center;gap:4px;height:46px;padding:0 8px;background:var(--tab);border-top:1px solid var(--line)}
+#nav>button,#menu-wrap>button{width:32px;height:32px;flex:none;color:var(--muted)}
+#omni{flex:1;min-width:0;height:32px;display:flex;align-items:center;background:var(--field);border:1px solid var(--line);border-radius:16px;padding:0 14px;margin:0 4px;transition:border-color .18s ease,box-shadow .18s ease}
+#omni:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px #2a6ad125}
+#addr{flex:1;min-width:0;border:0;outline:0;background:none;color:var(--ink);font:inherit;font-size:14px;user-select:text;-webkit-user-select:text}
+#addr::placeholder{color:var(--muted)}
+#dl,#menu-wrap{position:relative}#badge{position:absolute;top:2px;right:2px;min-width:8px;height:8px;border-radius:4px;background:var(--accent);display:none}
+#status{max-width:230px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--accent);display:none;padding:0 4px}
+#note{max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--muted);display:none;padding:0 6px}
+#menu-pop{position:absolute;right:0;top:38px;display:block;min-width:158px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);z-index:10;opacity:0;visibility:hidden;transform:translateY(-7px) scale(.98);transform-origin:top right;pointer-events:none;transition:opacity .17s ease,transform .17s ease,visibility .17s ease}
+#menu-pop.open{opacity:1;visibility:visible;transform:none;pointer-events:auto}
+#menu-pop button{display:flex;justify-content:flex-start;gap:10px;width:100%;height:35px;padding:0 10px;border-radius:8px;color:var(--ink)}
+#menu-pop svg{width:16px;height:16px;color:var(--muted)}
+#progress{position:absolute;left:0;right:0;bottom:0;height:3px;display:none;overflow:hidden;z-index:11}
+#bar{height:100%;width:0;background:var(--accent);box-shadow:0 0 8px var(--accent);transition:width .14s linear}
+</style>
+<body>
+<div id="tabs"><div id="list"></div><button id="add" data-i18n-title="newTab" title="New tab (Ctrl+T)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+<div id="winbar">
+<button id="win-min" data-i18n-title="minimize" title="Minimize"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+<button id="win-max" data-i18n-title="maximize" title="Maximize"><svg viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg></button>
+<button id="win-close" data-i18n-title="closeWindow" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+</div></div>
+<div id="nav">
+<button id="back" data-i18n-title="back" title="Back (Alt+←)"><svg viewBox="0 0 24 24"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
+<button id="fwd" data-i18n-title="forward" title="Forward (Alt+→)"><svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+<button id="reload" data-i18n-title="reload" title="Reload (Ctrl+R)"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg></button>
+<button id="home" data-i18n-title="home" title="Home"><svg viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/></svg></button>
+<div id="omni"><input id="addr" spellcheck="false" autocomplete="off" data-i18n-ph="search" placeholder="Search or address"></div>
+<span id="status"></span><span id="note"></span>
+<button id="dl" data-i18n-title="downloads" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg><i id="badge"></i></button>
+<div id="menu-wrap"><button id="menu" data-i18n-title="menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+<div id="menu-pop">
+<button id="m-history"><svg viewBox="0 0 24 24"><path d="M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg><span data-i18n="history">History</span></button>
+<button id="m-bookmarks"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-5-6 5z"/></svg><span data-i18n="bookmarks">Bookmarks</span></button>
+<button id="m-engine"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM8 9l2 2-2 2m4 0h4"/></svg><span data-i18n="engine">Проверка движка</span></button>
+<button id="m-settings"><svg viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 17h2m4 0h10M14 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M8 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0"/></svg><span data-i18n="settings">Settings</span></button>
+</div></div>
+</div>
+<div id="progress"><div id="bar"></div></div>
+<script>
+const send=o=>window.ipc.postMessage(JSON.stringify(o));
+const $=id=>document.getElementById(id);
+const X='<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+const RELOAD='<svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/></svg>';
+const MAX='<svg viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></svg>';
+const RESTORE='<svg viewBox="0 0 24 24"><path d="M8 4h12v12M4 8h12v12H4z"/></svg>';
+let st={tabs:[],active:0},editing=false,noteTimer=0,lastUrl=null,lastActive=0,maximized=false;
+function syncWin(){$('win-max').firstElementChild.innerHTML=maximized?RESTORE:MAX;$('win-max').title=M(maximized?'restore':'maximize')}
+function closeMenu(){const p=$('menu-pop');if(p.classList.contains('open')){p.classList.remove('open');send({cmd:'menu',open:false})}}
+function render(){
+ const list=$('list');list.textContent='';
+ for(const t of st.tabs){
+  const d=document.createElement('div');d.className='tab'+(t.id===st.active?' on':'');
+  d.title=t.title||M('newTabShort');
+  if(t.empty){const im=document.createElement('img');im.className='fav';im.src='logo.png';im.alt='';d.append(im)}
+  else if(t.loading){const s=document.createElement('i');s.className='dot';d.append(s)}
+  const l=document.createElement('span');l.className='t';l.textContent=t.title||(t.loading?M('loadingTab'):M('newTabShort'));
+  const b=document.createElement('button');b.className='x';b.title=M('closeTab');b.innerHTML=X;
+  b.onclick=e=>{e.stopPropagation();send({cmd:'close',id:t.id})};
+  d.append(l,b);d.onmousedown=e=>{if(e.button===1){e.preventDefault();send({cmd:'close',id:t.id})}else if(e.button===0&&t.id!==st.active)send({cmd:'switch',id:t.id})};
+  list.append(d);
+ }
+ const a=st.tabs.find(t=>t.id===st.active);
+ if(a&&!editing&&(a.url!==lastUrl||document.activeElement!==$('addr'))){$('addr').value=a.url;lastUrl=a.url}
+ $('reload').innerHTML=a&&a.loading?X:RELOAD;
+ $('reload').title=a&&a.loading?M('stop'):M('reload');
+ $('badge').style.display=st.dlActive?'block':'none';
+ $('progress').style.display=a&&a.loading?'block':'none';
+ $('bar').style.width=(a?a.pct:0)+'%';
+ const status=$('status');
+ status.textContent=a&&a.loading?M('loading')+' '+Math.round(a.pct)+'%'+(a.speed?' · '+a.speed+' KB/s':''):'';
+ status.style.display=status.textContent?'block':'none';
+}
+window.meowState=s=>{
+ if(s.active!==lastActive){lastActive=s.active;closeMenu()}
+ st=s;render();
+ if(typeof s.maximized==='boolean'&&s.maximized!==maximized){maximized=s.maximized;syncWin()}
+ if(s.note){const n=$('note');n.textContent=s.note;n.style.display='block';clearTimeout(noteTimer);noteTimer=setTimeout(()=>n.style.display='none',5000)}
+};
+window.focusAddr=()=>{const a=$('addr');a.focus();a.select()};
+$('add').onclick=()=>send({cmd:'new'});
+$('back').onclick=()=>send({cmd:'back'});
+$('fwd').onclick=()=>send({cmd:'forward'});
+$('home').onclick=()=>send({cmd:'go',text:''});
+$('dl').onclick=()=>send({cmd:'page',page:'downloads'});
+$('reload').onclick=()=>{const a=st.tabs.find(t=>t.id===st.active);send({cmd:a&&a.loading?'stop':'reload'})};
+$('menu').onclick=e=>{e.stopPropagation();const p=$('menu-pop');const open=!p.classList.contains('open');p.classList.toggle('open',open);send({cmd:'menu',open})};
+$('m-history').onclick=()=>{closeMenu();send({cmd:'page',page:'history'})};
+$('m-bookmarks').onclick=()=>{closeMenu();send({cmd:'page',page:'bookmarks'})};
+$('m-settings').onclick=()=>{closeMenu();send({cmd:'page',page:'settings'})};
+$('m-engine').onclick=()=>{closeMenu();send({cmd:'page',page:'engine'})};
+document.addEventListener('click',e=>{if(!$('menu-wrap').contains(e.target))closeMenu()});
+$('win-min').onclick=()=>send({cmd:'win',v:'min'});
+$('win-max').onclick=()=>{maximized=!maximized;syncWin();send({cmd:'win',v:'max'})};
+$('win-close').onclick=()=>send({cmd:'win',v:'close'});
+$('tabs').onmousedown=e=>{if(e.button!==0||e.target.closest('button,.tab,input,a'))return;send({cmd:'win',v:'drag'})};
+const addr=$('addr');
+addr.onfocus=()=>{editing=true;setTimeout(()=>addr.select())};
+addr.onblur=()=>{editing=false;lastUrl=null;render()};
+addr.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();send({cmd:'go',text:addr.value});addr.blur()}else if(e.key==='Escape'){addr.blur()}};
+document.addEventListener('contextmenu',e=>{if(e.target!==addr)e.preventDefault()});
+window.addEventListener('meow-settings',()=>{render();syncWin()});
+syncWin();
+send({cmd:'ready'});
+</script>

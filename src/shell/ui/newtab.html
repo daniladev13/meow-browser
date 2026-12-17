@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Новая вкладка • MeowBrowser</title>
+<style>
+:root{
+ color-scheme:light;
+ --page:#f7f9fc;
+ --ink:#263247;
+ --muted:#7b8798;
+ --accent:#477bc2;
+ --menu:#fff;
+ --menu-border:#e5eaf1;
+ --shadow:0 12px 34px rgba(33,54,84,.12),0 2px 7px rgba(33,54,84,.06);
+}
+:root[data-theme=dark]{
+ color-scheme:dark;
+ --page:#1b2029;
+ --ink:#edf2fa;
+ --muted:#a1adbd;
+ --accent:#91baff;
+ --menu:#272e39;
+ --menu-border:#3c4655;
+ --shadow:0 12px 34px rgba(0,0,0,.32),0 2px 7px rgba(0,0,0,.18);
+}
+*{box-sizing:border-box}
+html,body{width:100%;min-height:100%;margin:0}
+body{
+ min-height:100vh;
+ padding:28px 22px;
+ display:flex;
+ align-items:center;
+ justify-content:center;
+ overflow-x:hidden;
+ background:var(--page);
+ color:var(--ink);
+ font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+}
+button,input{font:inherit}
+.start{
+ width:100%;
+ display:flex;
+ flex-direction:column;
+ align-items:center;
+ justify-content:center;
+ transform:translateY(-2.5vh);
+}
+.cat{
+ display:block;
+ width:clamp(118px,16vw,174px);
+ height:auto;
+ max-height:clamp(148px,23vh,205px);
+ object-fit:contain;
+ margin:0 0 19px;
+ user-select:none;
+ -webkit-user-drag:none;
+}
+.search-row{
+ position:relative;
+ display:flex;
+ align-items:center;
+ gap:13px;
+ width:min(690px,100%);
+}
+.engine-wrap{position:relative;flex:none}
+.engine-trigger{
+ width:54px;
+ height:54px;
+ display:grid;
+ place-items:center;
+ border:1px solid #e5eaf1;
+ border-radius:17px;
+ background:#fff;
+ color:#62738b;
+ box-shadow:0 4px 15px rgba(34,54,84,.07);
+ cursor:pointer;
+ transition:transform .16s ease,border-color .16s ease,box-shadow .16s ease,color .16s ease;
+}
+.engine-trigger:hover,.engine-trigger[aria-expanded=true]{
+ color:#477bc2;
+ border-color:#c8d8ed;
+ box-shadow:0 6px 19px rgba(34,75,130,.12);
+}
+.engine-trigger:active{transform:scale(.96)}
+.engine-trigger:focus-visible,.engine-option:focus-visible,.search-input:focus-visible{
+ outline:3px solid rgba(71,123,194,.25);
+ outline-offset:2px;
+}
+.engine-trigger svg{width:23px;height:23px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round}
+.engine-menu{
+ position:absolute;
+ left:0;
+ bottom:calc(100% + 11px);
+ z-index:5;
+ width:205px;
+ padding:7px;
+ border:1px solid var(--menu-border);
+ border-radius:14px;
+ background:var(--menu);
+ box-shadow:var(--shadow);
+ opacity:0;
+ visibility:hidden;
+ pointer-events:none;
+ transform:translateY(7px) scale(.98);
+ transform-origin:bottom left;
+ transition:opacity .15s ease,transform .15s ease,visibility .15s ease;
+}
+.engine-menu.open{
+ opacity:1;
+ visibility:visible;
+ pointer-events:auto;
+ transform:none;
+}
+.engine-menu-title{padding:7px 10px 6px;color:var(--muted);font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase}
+.engine-option{
+ width:100%;
+ min-height:40px;
+ display:flex;
+ align-items:center;
+ justify-content:space-between;
+ gap:12px;
+ padding:0 10px;
+ border:0;
+ border-radius:9px;
+ background:transparent;
+ color:var(--ink);
+ text-align:left;
+ cursor:pointer;
+}
+.engine-option:hover{background:rgba(127,148,176,.12)}
+.engine-option[aria-checked=true]{color:var(--accent);font-weight:600}
+.engine-option .check{width:16px;height:16px;opacity:0}
+.engine-option[aria-checked=true] .check{opacity:1}
+.search-form{
+ flex:1;
+ min-width:0;
+ height:62px;
+ display:flex;
+ align-items:center;
+ gap:13px;
+ padding:0 20px 0 22px;
+ border:1px solid #e3e8ef;
+ border-radius:19px;
+ background:#fff;
+ box-shadow:0 7px 25px rgba(37,57,86,.09),0 1px 3px rgba(37,57,86,.04);
+ transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease;
+}
+.search-form:focus-within{
+ border-color:#b9cce5;
+ box-shadow:0 9px 30px rgba(45,88,145,.13),0 0 0 3px rgba(71,123,194,.08);
+}
+.search-input{
+ flex:1;
+ min-width:0;
+ height:100%;
+ padding:0;
+ border:0;
+ outline:0;
+ background:transparent;
+ color:#263247;
+ font-size:16px;
+ user-select:text;
+}
+.search-input::placeholder{color:#98a3b2;opacity:1}
+.search-submit{
+ width:34px;
+ height:34px;
+ flex:none;
+ display:grid;
+ place-items:center;
+ border:0;
+ border-radius:11px;
+ background:transparent;
+ color:#8a97a8;
+ cursor:pointer;
+ transition:background .15s ease,color .15s ease;
+}
+.search-submit:hover{background:#f0f4fa;color:#477bc2}
+.search-submit svg{width:20px;height:20px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+@media(max-width:520px){
+ body{padding:20px 14px}
+ .search-row{gap:9px}
+ .engine-trigger{width:48px;height:52px;border-radius:15px}
+ .search-form{height:58px;padding:0 14px 0 17px;border-radius:17px}
+ .search-input{font-size:15px}
+}
+@media(max-height:520px){
+ body{align-items:flex-start;padding-top:18px}
+ .start{transform:none}
+ .cat{width:94px;max-height:116px;margin-bottom:10px}
+ .search-form{height:52px}
+ .engine-trigger{height:48px}
+}
+</style>
+</head>
+<body>
+<main class="start">
+ <img class="cat" src="logo.png" alt="MeowBrowser" draggable="false">
+ <div class="search-row">
+  <div class="engine-wrap">
+   <button class="engine-trigger" id="engine-trigger" type="button" aria-label="Выбрать поисковик" aria-haspopup="menu" aria-expanded="false" title="Выбрать поисковик">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+   </button>
+   <div class="engine-menu" id="engine-menu" role="menu" aria-label="Поисковик">
+    <div class="engine-menu-title" id="engine-menu-title">Поисковик</div>
+    <button class="engine-option" type="button" role="menuitemradio" data-engine="google" aria-checked="true"><span>Google</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="engine-option" type="button" role="menuitemradio" data-engine="duckduckgo" aria-checked="false"><span>DuckDuckGo</span><svg class="check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+   </div>
+  </div>
+  <form class="search-form" id="search-form" role="search">
+   <input class="search-input" id="search-input" type="search" name="q" autocomplete="off" spellcheck="false" placeholder="Поиск в интернете" aria-label="Поисковый запрос">
+   <button class="search-submit" type="submit" aria-label="Найти" title="Найти">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
+   </button>
+  </form>
+ </div>
+</main>
+<script>
+'use strict';
+const send = data => window.ipc.postMessage(JSON.stringify(data));
+const $ = id => document.getElementById(id);
+const trigger = $('engine-trigger');
+const menu = $('engine-menu');
+const input = $('search-input');
+let selectedEngine = (window.meowSettings && window.meowSettings.engine) || 'google';
+
+function updateLabels(){
+ const ru = !window.meowSettings || window.meowSettings.lang !== 'en';
+ input.placeholder = ru ? 'Поиск в интернете' : 'Search the web';
+ input.setAttribute('aria-label', ru ? 'Поисковый запрос' : 'Search query');
+ $('engine-menu-title').textContent = ru ? 'Поисковик' : 'Search engine';
+ trigger.title = ru ? 'Выбрать поисковик' : 'Choose search engine';
+ trigger.setAttribute('aria-label', trigger.title);
+}
+function updateEngineOptions(){
+ document.querySelectorAll('[data-engine]').forEach(option => {
+  const active = option.dataset.engine === selectedEngine;
+  option.setAttribute('aria-checked', String(active));
+ });
+}
+function closeMenu(){
+ menu.classList.remove('open');
+ trigger.setAttribute('aria-expanded','false');
+}
+function toggleMenu(){
+ const open = !menu.classList.contains('open');
+ menu.classList.toggle('open',open);
+ trigger.setAttribute('aria-expanded',String(open));
+}
+trigger.addEventListener('click',toggleMenu);
+document.querySelectorAll('[data-engine]').forEach(option => {
+ option.addEventListener('click',() => {
+  selectedEngine = option.dataset.engine;
+  updateEngineOptions();
+  closeMenu();
+  // Сохраняем выбор в профиле браузера через существующий Rust IPC.
+  send({cmd:'settings',engine:selectedEngine});
+  input.focus();
+ });
+});
+document.addEventListener('pointerdown',event => {
+ if(!event.target.closest('.engine-wrap')) closeMenu();
+});
+document.addEventListener('keydown',event => {
+ if(event.key === 'Escape' && menu.classList.contains('open')){
+  closeMenu();
+  trigger.focus();
+ }
+});
+$('search-form').addEventListener('submit',event => {
+ event.preventDefault();
+ const query = input.value.trim();
+ if(!query) return;
+ closeMenu();
+ send({cmd:'go',text:query});
+});
+window.addEventListener('meow-settings',() => {
+ const settings = window.meowSettings || {};
+ if(settings.engine) selectedEngine = settings.engine;
+ updateLabels();
+ updateEngineOptions();
+});
+updateLabels();
+updateEngineOptions();
+</script>
+</body>
+</html>
