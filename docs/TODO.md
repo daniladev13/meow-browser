@@ -3,15 +3,17 @@
 - [x] Базовая раскладка: Flex row с basis/grow/shrink/wrap/justify-content, column flow; Grid с fixed/percentage/fr/auto треками.
 - [x] Базовый Grid: повторяемые fixed/percentage/fr/auto колонки и gap.
 - [x] Block borders, box sizing и overflow hidden/clip/vertical scroll.
-- [x] Ограниченный статический SVG: примитивы без скриптов и внешних ресурсов; безопасное fallback-семейство шрифтов.
+- [x] Ограниченный SVG: примитивы и базовые `<path>` команды без скриптов и внешних ресурсов; безопасное fallback-семейство шрифтов.
 - [x] Частичный CSS positioning: absolute/fixed inset, explicit size и sibling z-index; подробные ограничения описаны в compatibility doc.
-- [x] Принудительная ширина viewport для ограниченного `<body>` и поддержка textarea в GET-формах.
-- [ ] Полная CSS-совместимость: intrinsic sizing, grid placement, align-items, полная position/z-index семантика, горизонтальный overflow, SVG path/transform/gradients и web fonts.
-- [ ] DOM/Web API, безопасная реализация внешнего JS.
+- [x] Учитываются авторские width/max-width и горизонтальное auto-центрирование `<body>`; поддерживается textarea в GET-формах.
+- [ ] Полная CSS-совместимость: intrinsic sizing, grid placement, полная flex/grid alignment, position/z-index семантика, горизонтальный overflow, SVG transform/gradients/text/use и web fonts.
+- [ ] Полная DOM/Web API-совместимость: CatEngine уже исполняет ограниченные classic scripts, MutationObserver и same-origin GET fetch/XHR; остаются модули, CORS, POST, cookies/storage semantics и многие браузерные API.
 
 Подробности ограничений и проверки: [COMPATIBILITY-0.11.md](COMPATIBILITY-0.11.md).
 
-# Приоритеты 0.10.0 → 0.11.0 (история)
+# Исторический план 0.10.0 → 0.11.0
+
+Ниже оставлена история задач; текущий статус реализации см. в верхнем блоке этого файла. Некоторые старые пункты отражают состояние на момент планирования и уже не являются актуальным описанием CatEngine.
 
 - [x] Адаптивный CSS и повторный каскад без сети.
 - [x] Единицы размеров, width/min/max, padding/margin, горизонтальное auto центрирование.
@@ -45,9 +47,9 @@
 
 # MeowBrowser · TODO
 
-База — 0.4.0. Номера следующих версий и порядок этапов предложены для планирования. P0 блокирует ближайший выпуск или включение внешних script-ресурсов и сетевых Web API. P1 нужен для повседневного использования. P2 расширяет совместимость.
+База — 0.4.0. Номера следующих версий и порядок этапов предложены для планирования. Этот нижний план — архивная дорожная карта ранних версий. Он не является актуальным перечнем функций; актуальные ограничения CatEngine перечислены в верхнем статусном блоке и `COMPATIBILITY-0.11.md`.
 
-**Ближайшая цель** — при аварии JavaScript одна вкладка предлагает перезагрузку, остальные продолжают работать. В CatEngine разрешено ограниченное исполнение встроенных скриптов; внешние script-ресурсы и сетевые Web API остаются выключенными до проверки системной песочницы.
+**Актуальное состояние:** CatEngine загружает ограниченный набор classic external scripts, поддерживает базовые DOM mutations и `MutationObserver`, а также same-origin GET `fetch`/XHR через сетевой брокер Rust. JavaScript остаётся в отдельном QuickJS-процессе без прямого доступа к сети и файловой системе. Это не означает полной реализации CSP/CORS или полной браузерной изоляции. Память, размер IPC, число запросов и передаваемые таблицы стилей ограничены. Проверки на целевой Windows-сборке и замеры RSS всё ещё требуются.
 
 ## Что уже работает в 0.4.0
 

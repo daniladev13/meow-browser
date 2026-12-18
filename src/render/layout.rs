@@ -11,26 +11,173 @@ fn svg_number(el:&Element,name:&str,default:f32)->f32{
     el.attr(name).and_then(|v|v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f32>().ok())
         .filter(|v|v.is_finite()).map(|v|v.clamp(-8192.,8192.)).unwrap_or(default)
 }
-fn svg_color(el:&Element,name:&str,inherited:Option<egui::Color32>)->Option<egui::Color32>{
+fn svg_color(el:&Element,name:&str,inherited:Option<egui::Color32>,current_color:egui::Color32)->Option<egui::Color32>{
     match el.attr(name) {
         Some(v) if v.eq_ignore_ascii_case("none")=>None,
+        Some(v) if v.eq_ignore_ascii_case("currentcolor")=>Some(current_color),
         Some(v)=>crate::css::color(&v.to_ascii_lowercase()),
         None=>inherited,
     }
 }
-fn svg_convex(points:&[[f32;2]])->bool{
-    let mut sign=0i8;
-    for i in 0..points.len(){
-        let a=points[i];let b=points[(i+1)%points.len()];let c=points[(i+2)%points.len()];
-        let cross=(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
-        if cross.abs()<0.001{continue}
-        let next=if cross>0.{1}else{-1};
-        if sign!=0&&sign!=next{return false}
-        sign=next;
+#[derive(Copy,Clone)]
+enum SvgPathToken{Command(char),Number(f32)}
+fn svg_path_tokens(data:&str)->Vec<SvgPathToken>{
+    let bytes=data.as_bytes();let mut i=0;let mut out=Vec::new();
+    while i<bytes.len()&&out.len()<4096{
+        let c=bytes[i] as char;
+        if c.is_ascii_whitespace()||c==','{i+=1;continue}
+        if c.is_ascii_alphabetic(){out.push(SvgPathToken::Command(c));i+=1;continue}
+        let start=i;
+        if matches!(bytes[i],b'+'|b'-'){i+=1;}
+        while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+        if i<bytes.len()&&bytes[i]==b'.'{i+=1;while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}}
+        if i<bytes.len()&&matches!(bytes[i],b'e'|b'E'){
+            let exponent=i;i+=1;if i<bytes.len()&&matches!(bytes[i],b'+'|b'-'){i+=1;}
+            let digits=i;while i<bytes.len()&&bytes[i].is_ascii_digit(){i+=1;}
+            if digits==i{i=exponent;}
+        }
+        if start==i{return Vec::new()}
+        let Ok(value)=data[start..i].parse::<f32>() else{return Vec::new()};
+        if !value.is_finite(){return Vec::new()}
+        out.push(SvgPathToken::Number(value.clamp(-8192.,8192.)));
     }
-    sign!=0
+    out
 }
-fn parse_svg(root:&Element)->SvgImage{
+fn svg_path_subpaths(data:&str)->Vec<(Vec<[f32;2]>,bool)>{
+    let tokens=svg_path_tokens(data);let mut paths=Vec::new();let mut points=Vec::new();
+    let(mut index,mut command,mut current,mut start)=(0usize,None,[0f32;2],[0f32;2]);
+    let mut quadratic_control=None;let mut cubic_control=None;
+    let flush=|points:&mut Vec<[f32;2]>,paths:&mut Vec<(Vec<[f32;2]>,bool)>,closed:bool|{
+        if points.len()>=2&&paths.len()<32{paths.push((std::mem::take(points),closed))}else{points.clear()}
+    };
+    while index<tokens.len()&&paths.len()<32{
+        if let SvgPathToken::Command(next)=tokens[index]{
+            command=Some(next);index+=1;
+            if matches!(next,'Z'|'z'){
+                if points.len()>=3{if points.first()!=points.last(){points.push(start)}flush(&mut points,&mut paths,true)}
+                current=start;quadratic_control=None;cubic_control=None;command=None;continue;
+            }
+            if !matches!(next,'M'|'m'|'L'|'l'|'H'|'h'|'V'|'v'|'Q'|'q'|'T'|'t'|'C'|'c'|'S'|'s'|'A'|'a'){
+                command=None;continue;
+            }
+        }
+        let Some(cmd)=command else{index+=1;continue};
+        let relative=cmd.is_ascii_lowercase();let upper=cmd.to_ascii_uppercase();
+        let number=|tokens:&[SvgPathToken],index:&mut usize|->Option<f32>{
+            match tokens.get(*index){Some(SvgPathToken::Number(v))=>{*index+=1;Some(*v)},_=>None}
+        };
+        let old=current;
+        match upper{
+            'M'|'L'=>{
+                let Some(x)=number(&tokens,&mut index)else{command=None;continue};
+                let Some(y)=number(&tokens,&mut index)else{command=None;continue};
+                current=if relative{[old[0]+x,old[1]+y]}else{[x,y]};
+                if upper=='M'{
+                    if !points.is_empty(){flush(&mut points,&mut paths,false)}
+                    start=current;points.push(current);command=Some(if relative{'l'}else{'L'});
+                }else if points.len()<256{points.push(current)}
+                quadratic_control=None;cubic_control=None;
+            }
+            'H'=>{
+                let Some(x)=number(&tokens,&mut index)else{command=None;continue};
+                current[0]=if relative{old[0]+x}else{x};if points.len()<256{points.push(current)}
+                quadratic_control=None;cubic_control=None;
+            }
+            'V'=>{
+                let Some(y)=number(&tokens,&mut index)else{command=None;continue};
+                current[1]=if relative{old[1]+y}else{y};if points.len()<256{points.push(current)}
+                quadratic_control=None;cubic_control=None;
+            }
+            'Q'|'T'=>{
+                let control=if upper=='Q'{
+                    let(Some(x),Some(y))=(number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                    if relative{[old[0]+x,old[1]+y]}else{[x,y]}
+                }else{quadratic_control.map(|p:[f32;2]|[2.*old[0]-p[0],2.*old[1]-p[1]]).unwrap_or(old)};
+                let(Some(x),Some(y))=(number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                let end=if relative{[old[0]+x,old[1]+y]}else{[x,y]};
+                if points.is_empty(){points.push(old)}
+                for step in 1..=6{if points.len()>=256{break}let t=step as f32/6.;let u=1.-t;points.push([u*u*old[0]+2.*u*t*control[0]+t*t*end[0],u*u*old[1]+2.*u*t*control[1]+t*t*end[1]])}
+                current=end;quadratic_control=Some(control);cubic_control=None;
+            }
+            'C'|'S'=>{
+                let first=if upper=='C'{
+                    let(Some(x),Some(y))=(number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                    if relative{[old[0]+x,old[1]+y]}else{[x,y]}
+                }else{cubic_control.map(|p:[f32;2]|[2.*old[0]-p[0],2.*old[1]-p[1]]).unwrap_or(old)};
+                let(second,end)=if upper=='C'{
+                    let(Some(x1),Some(y1),Some(x),Some(y))=(number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                    (if relative{[old[0]+x1,old[1]+y1]}else{[x1,y1]},if relative{[old[0]+x,old[1]+y]}else{[x,y]})
+                }else{
+                    let(Some(x),Some(y),Some(ex),Some(ey))=(number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                    (if relative{[old[0]+x,old[1]+y]}else{[x,y]},if relative{[old[0]+ex,old[1]+ey]}else{[ex,ey]})
+                };
+                if points.is_empty(){points.push(old)}
+                for step in 1..=8{if points.len()>=256{break}let t=step as f32/8.;let u=1.-t;points.push([u*u*u*old[0]+3.*u*u*t*first[0]+3.*u*t*t*second[0]+t*t*t*end[0],u*u*u*old[1]+3.*u*u*t*first[1]+3.*u*t*t*second[1]+t*t*t*end[1]])}
+                current=end;cubic_control=Some(second);quadratic_control=None;
+            }
+            'A'=>{
+                // Arc flags and rotation are retained as bounded numeric arguments;
+                // the current renderer approximates the arc by its endpoint chord.
+                let(Some(_rx),Some(_ry),Some(_rotation),Some(_large),Some(_sweep),Some(x),Some(y))=(number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index),number(&tokens,&mut index))else{command=None;continue};
+                current=if relative{[old[0]+x,old[1]+y]}else{[x,y]};if points.len()<256{points.push(current)}
+                quadratic_control=None;cubic_control=None;
+            }
+            _=>{command=None;}
+        }
+    }
+    if !points.is_empty(){flush(&mut points,&mut paths,false)}
+    paths
+}
+fn svg_triangulate(points:&[[f32;2]])->Vec<Vec<[f32;2]>>{
+    if points.len()<3||points.len()>256{return Vec::new()}
+    let area:f32=(0..points.len()).map(|i|{
+        let a=points[i];let b=points[(i+1)%points.len()];a[0]*b[1]-b[0]*a[1]
+    }).sum();
+    if area.abs()<0.001{return Vec::new()}
+    let orientation=if area>0.{1.}else{-1.};
+    let mut indices:Vec<usize>=(0..points.len()).collect();let mut triangles=Vec::new();
+    let inside=|p:[f32;2],a:[f32;2],b:[f32;2],c:[f32;2]|{
+        let cross=|u:[f32;2],v:[f32;2],w:[f32;2]|(v[0]-u[0])*(w[1]-u[1])-(v[1]-u[1])*(w[0]-u[0]);
+        let x=cross(a,b,p)*orientation;let y=cross(b,c,p)*orientation;let z=cross(c,a,p)*orientation;
+        x>=-0.001&&y>=-0.001&&z>=-0.001
+    };
+    let cross=|a:[f32;2],b:[f32;2],c:[f32;2]|(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
+    let mut attempts=0;
+    while indices.len()>3&&attempts<points.len()*points.len(){
+        let mut ear=None;
+        for i in 0..indices.len(){
+            let a=points[indices[(i+indices.len()-1)%indices.len()]];let b=points[indices[i]];let c=points[indices[(i+1)%indices.len()]];
+            if cross(a,b,c)*orientation<=0.001{continue}
+            if indices.iter().any(|&j|j!=indices[(i+indices.len()-1)%indices.len()]&&j!=indices[i]&&j!=indices[(i+1)%indices.len()]&&inside(points[j],a,b,c)){continue}
+            ear=Some((i,vec![a,b,c]));break;
+        }
+        if let Some((i,triangle))=ear{triangles.push(triangle);indices.remove(i);}else{return Vec::new()}
+        attempts+=1;
+    }
+    if indices.len()==3{triangles.push(indices.iter().map(|&i|points[i]).collect())}
+    triangles
+}
+fn svg_add_path(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,stroke_width:f32,shapes:&mut Vec<SvgShape>){
+    let Some(data)=el.attr("d").filter(|v|v.len()<=16*1024)else{return};
+    for (mut points,closed) in svg_path_subpaths(data){
+        if points.len()<2{continue}
+        // SVG fills implicitly close open subpaths. The outline keeps its authored closure.
+        if let Some(color)=fill{
+            if points.len()>=3{
+                if points.first()!=points.last(){points.push(points[0])}
+                let polygon=&points[..points.len()-1];
+                for triangle in svg_triangulate(polygon){
+                    if shapes.len()>=512{return}
+                    shapes.push(SvgShape::Polygon{points:triangle,fill:Some(color),stroke:None,stroke_width,closed:true});
+                }
+            }
+        }
+        if let Some(color)=stroke{
+            if shapes.len()<512{shapes.push(SvgShape::Polygon{points,fill:None,stroke:Some(color),stroke_width,closed})}
+        }
+    }
+}
+fn parse_svg(root:&Element,current_color:egui::Color32)->SvgImage{
     let view_box=root.attr("viewbox").and_then(|v|{
         let nums:Vec<f32>=v.split(|c:char|c.is_ascii_whitespace()||c==',').filter(|v|!v.is_empty())
             .filter_map(|v|v.parse::<f32>().ok()).take(4).collect();
@@ -40,10 +187,10 @@ fn parse_svg(root:&Element)->SvgImage{
     let width=svg_number(root,"width",view_box[2]).clamp(1.,4096.);
     let height=svg_number(root,"height",view_box[3]).clamp(1.,4096.);
     let mut shapes=Vec::new();
-    fn walk(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,shapes:&mut Vec<SvgShape>,depth:u8){
+    fn walk(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,current_color:egui::Color32,shapes:&mut Vec<SvgShape>,depth:u8){
         if depth>16||shapes.len()>=512||matches!(el.tag.as_str(),"script"|"foreignobject"|"use"|"image"|"text"|"style") {return}
-        let fill=svg_color(el,"fill",fill);
-        let stroke=svg_color(el,"stroke",stroke);
+        let fill=svg_color(el,"fill",fill,current_color);
+        let stroke=svg_color(el,"stroke",stroke,current_color);
         let stroke_width=svg_number(el,"stroke-width",1.).clamp(0.,32.);
         let n=|name,default|svg_number(el,name,default);
         match el.tag.as_str(){
@@ -56,17 +203,26 @@ fn parse_svg(root:&Element)->SvgImage{
                         .filter_map(|v|v.parse::<f32>().ok()).take(512).collect::<Vec<_>>().chunks_exact(2)
                         .map(|pair|[pair[0].clamp(-8192.,8192.),pair[1].clamp(-8192.,8192.)]).collect();
                     let closed=el.tag=="polygon";
-                    if points.len()>=(if closed{3}else{2})&&(!closed||svg_convex(&points)){
-                        shapes.push(SvgShape::Polygon{points,fill:if closed{fill}else{None},stroke,stroke_width,closed});
+                    if points.len()>=(if closed{3}else{2}){
+                        if closed {
+                            if let Some(color)=fill {
+                                for triangle in svg_triangulate(&points) {
+                                    if shapes.len()>=512{break}
+                                    shapes.push(SvgShape::Polygon{points:triangle,fill:Some(color),stroke:None,stroke_width,closed:true});
+                                }
+                            }
+                        }
+                        if stroke.is_some()&&shapes.len()<512{shapes.push(SvgShape::Polygon{points,fill:None,stroke,stroke_width,closed});}
                     }
                 }
             }
+            "path"=>svg_add_path(el,fill,stroke,stroke_width,shapes),
             "svg"|"g"=>{},
             _=>return,
         }
-        for node in &el.children {if let Node::Element(child)=node{walk(child,fill,stroke,shapes,depth+1)}}
+        for node in &el.children {if let Node::Element(child)=node{walk(child,fill,stroke,current_color,shapes,depth+1)}}
     }
-    walk(root,crate::css::color("black"),None,&mut shapes,0);
+    walk(root,Some(current_color),None,current_color,&mut shapes,0);
     SvgImage{width,height,view_box,shapes}
 }
 
@@ -272,28 +428,18 @@ impl Builder {
             _ => {}
         }
         self.sheet.apply(el, path, &mut st);
-        let body_has_width_constraints = st.box_model.width.is_some()
-            || st.box_model.min_width.is_some()
-            || st.box_model.max_width.is_some()
-            || st.box_model.auto_margin[1]
-            || st.box_model.auto_margin[3]
-            || st.box_model.margin.iter().flatten().any(|v| v.px != 0. || v.fraction != 0.);
-        if tag == "body" && body_has_width_constraints {
-            // This browser mode deliberately overrides author body sizing.
-            st.width = None;
-            st.box_model.width = None;
-            st.box_model.min_width = None;
-            st.box_model.max_width = None;
-            st.box_model.margin = [Some(crate::css::Length::default()); 4];
-            st.box_model.auto_margin = [false; 4];
-            st.margin = 0.;
+        if tag == "html" {
+            self.page.canvas_bg = st.bg;
+        } else if tag == "body" && self.page.canvas_bg.is_none() {
+            // HTML's body background propagates to the canvas when the root is transparent.
+            self.page.canvas_bg = st.bg;
         }
         if st.hidden {
             return;
         }
         if tag=="svg" {
             self.flush();
-            self.blocks.push(Block{kind:Kind::Svg(parse_svg(el)),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
+            self.blocks.push(Block{kind:Kind::Svg(parse_svg(el,st.fg.unwrap_or(egui::Color32::BLACK))),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
             return;
         }
         let positioned = st.position != crate::css::Position::Static;
@@ -684,6 +830,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn svg_path_supports_relative_commands_and_quadratic_curves(){
+        let doc=html::parse(r##"<svg viewBox="0 0 20 20"><path fill="#123456" d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5-1-7-1"/></svg>"##);
+        let mut parsed=None;
+        doc.visit(&mut |element|if element.tag=="svg"{parsed=Some(parse_svg(element,egui::Color32::BLACK))});
+        let svg=parsed.expect("SVG root");
+        assert!(!svg.shapes.is_empty(),"path geometry should be tessellated");
+        assert!(svg.shapes.len()<=512);
+    }
+
+    #[test]
     fn responsive_images_select_srcset_and_picture_sources(){
         assert_eq!(srcset_choice("/small.png 480w, /medium.png 1024w, /large.png 1600w",1024.),Some("/medium.png"));
         let page=build_page("https://example.org/dir/",r#"
@@ -750,7 +906,7 @@ mod regression {
         assert_eq!(p.images, ["https://example.org/a/a.png"])
     }
     #[test]
-    fn body_width_fills_viewport_despite_author_max_width() {
+    fn body_respects_author_width_and_auto_margins() {
         let mut page = build_page(
             "https://example.org/",
             r#"<style>body{width:760px;max-width:760px;margin:48px auto}</style>
@@ -770,10 +926,11 @@ mod regression {
             None
         }
         let style = body(&page.blocks).expect("body block");
-        assert_eq!(style.box_model.width, None);
-        assert_eq!(style.box_model.max_width, None);
-        assert_eq!(style.box_model.margin, [Some(crate::css::Length::default()); 4]);
-        assert_eq!(crate::css::geometry::box_metrics(style, 1280.).content_width, 1280.);
+        assert_eq!(style.box_model.width, Some(crate::css::Length { px: 760., fraction: 0. }));
+        assert_eq!(style.box_model.max_width, Some(crate::css::Length { px: 760., fraction: 0. }));
+        assert_eq!(style.box_model.margin[0], Some(crate::css::Length { px: 48., fraction: 0. }));
+        assert!(style.box_model.auto_margin[1] && style.box_model.auto_margin[3]);
+        assert_eq!(crate::css::geometry::box_metrics(style, 1280.).content_width, 760.);
 
         reflow(&mut page, crate::css::Viewport::new(640., 800.));
         assert_eq!(crate::css::geometry::box_metrics(body(&page.blocks).unwrap(), 640.).content_width, 640.);

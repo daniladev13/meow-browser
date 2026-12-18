@@ -141,6 +141,9 @@ impl Job {
                     hits += usize::from(r.cached);
                     let css = r.text();
                     if let Some(js) = &mut source {
+                        if !js.styles.contains_key(url) {
+                            js.style_order.push(url.into());
+                        }
                         js.styles.insert(url.into(), css.clone());
                     }
                     Some(css)
@@ -180,13 +183,23 @@ impl Job {
                         skipped += 1;
                         continue;
                     }
-                    if resource.mime.is_empty() || resource.mime.contains("javascript") || resource.mime.starts_with("text/") {
+                    let script_mime = resource.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                    let executable_mime = script_mime.is_empty()
+                        || matches!(script_mime.as_str(),
+                            "text/javascript" | "application/javascript"
+                            | "text/ecmascript" | "application/ecmascript"
+                            | "application/x-javascript" | "text/x-javascript");
+                    // Never feed an HTTP error/challenge HTML document to QuickJS
+                    // just because the server mislabeled it as text/*.
+                    if (200..300).contains(&resource.status) && executable_mime {
                         let code = resource.text();
                         if script_bytes + code.len() <= 3 * 1024 * 1024 {
                             script_bytes += code.len();
                             js.scripts.insert(url, code);
                             hits += usize::from(resource.cached);
                         }
+                    } else {
+                        skipped += 1;
                     }
                 }
             }
@@ -253,7 +266,7 @@ mod tests {
         let worker=std::thread::spawn(move||{
             for (path,mime,body) in [
                 ("/doc","text/html","<title>External</title><script src='/app.js'></script><p>Page body</p>"),
-                ("/app.js","text/javascript","document.title='External script ran';"),
+                ("/app.js","text/javascript; charset=utf-8","document.title='External script ran';"),
             ]{
                 let (mut conn,_)=server.accept().unwrap();
                 let mut reader=BufReader::new(&conn);
@@ -270,6 +283,37 @@ mod tests {
         assert_eq!(source.scripts.get(&format!("{origin}/app.js")).map(String::as_str),Some("document.title='External script ran';"));
         assert_eq!(source.base_url,format!("{origin}/doc"));
         assert!(matches!(rx.recv(),Ok(Message(77,Output::Done(0,0)))));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn external_script_http_error_is_not_mistaken_for_javascript() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            for (path, status, mime, body) in [
+                ("/doc", "200 OK", "text/html", "<title>External</title><script src='/s.js'></script><p>Page body</p>"),
+                ("/s.js", "404 Not Found", "text/html", "<!doctype html><title>Not found</title>"),
+            ] {
+                let (mut conn, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&conn);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(path));
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() { break; }
+                }
+                write!(conn, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        Job { refresh: false, id: 78, url: format!("{origin}/doc"), cancel: Default::default(), ctx: Context::default() }.load(&tx);
+        let Message(78, Output::Ready(page, _)) = rx.recv().unwrap() else { panic!("missing page") };
+        assert!(page.scripts_blocked);
+        assert!(page.source.is_none(), "HTML error document must never be evaluated as JavaScript");
+        assert!(page.text.contains("Page body"));
+        assert!(matches!(rx.recv(), Ok(Message(78, Output::Done(1, 0)))));
         worker.join().unwrap();
     }
 

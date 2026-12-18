@@ -62,6 +62,8 @@ pub struct Page {
     pub scripts_blocked: bool,
     pub style_input: Option<std::sync::Arc<layout::StyleInput>>,
     pub viewport: crate::css::Viewport,
+    /// Canvas background inherited from the root element (CSS paints it across the viewport).
+    pub canvas_bg: Option<egui::Color32>,
     pub source: Option<std::sync::Arc<crate::javascript::Source>>,
     pub title: String,
     pub url: String,

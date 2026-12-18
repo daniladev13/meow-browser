@@ -141,12 +141,46 @@ impl Job {
         let mut command = START;
         let mut visible = true;
         let mut queued_click = None;
+        let mut queued_network: Option<Vec<u8>> = None;
+        let mut network_requests = 0usize;
+        let mut network_bytes = 0usize;
         let mut timer: Option<Instant> = None;
         let mut deadline = Instant::now() + Duration::from_secs(3);
+        // Include both response-header and meta CSP policies for the trusted
+        // network bridge. The worker receives the same effective policy set.
+        let network_csp = {
+            let document = crate::html::parse(&self.source.html);
+            policies_for(&document, &self.source.csp)
+        };
         let source = WorkerSource {
             html: self.source.html.clone(),
             base_url: self.source.base_url.clone(),
             scripts: self.source.scripts.clone(),
+            styles: {
+                const LIMIT: usize = 512 * 1024;
+                let mut total = 0usize;
+                let mut selected = Vec::new();
+                for key in &self.source.style_order {
+                    if let Some(css) = self.source.styles.get(key) {
+                        if selected.len() >= 64 { break; }
+                        if css.len() > LIMIT.saturating_sub(total) { continue; }
+                        total += css.len();
+                        selected.push((key.clone(), css.clone()));
+                    }
+                }
+                // Older/custom Source producers may not fill style_order.
+                if selected.is_empty() && self.source.style_order.is_empty() {
+                    let mut entries: Vec<_> = self.source.styles.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    for (key, css) in entries {
+                        if selected.len() >= 64 { break; }
+                        if css.len() > LIMIT.saturating_sub(total) { continue; }
+                        total += css.len();
+                        selected.push((key.clone(), css.clone()));
+                    }
+                }
+                selected
+            },
             csp: self.source.csp.clone(),
         };
         let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;
@@ -157,6 +191,8 @@ impl Job {
             if !pending {
                 let next = if let Some(id) = queued_click.take() {
                     Some((CLICK, u32::to_le_bytes(id).to_vec()))
+                } else if let Some(body) = queued_network.take() {
+                    Some((NETWORK, body))
                 } else if visible && timer.is_some_and(|t| Instant::now() >= t) {
                     Some((TICK, vec![]))
                 } else {
@@ -229,9 +265,23 @@ impl Job {
                         serde_json::from_slice(&packet.body[4..]).map_err(|_| "Ошибочный DOM")?;
                     let mut nodes = 0;
                     snapshot.root.visit(&mut |_| nodes += 1);
-                    if nodes > 5000 || snapshot.logs.len() > 32 || snapshot.root.tag != "#document"
+                    if nodes > 5000 || snapshot.logs.len() > 32 || snapshot.requests.len() > 4 || snapshot.root.tag != "#document"
                     {
                         return Err("Неверный снимок JS".into());
+                    }
+                    if !snapshot.requests.is_empty() {
+                        let replies = fetch_requests(
+                            &snapshot.requests,
+                            &self.url,
+                            &network_csp,
+                            &mut network_requests,
+                            &mut network_bytes,
+                        )?;
+                        let body = serde_json::to_vec(&replies).map_err(|_| "Ошибка сериализации сетевого ответа")?;
+                        if body.is_empty() || body.len() > 2 * 1024 * 1024 {
+                            return Err("Ответ сетевого IPC превышает лимит".into());
+                        }
+                        queued_network = Some(body);
                     }
                     let page = layout::from_dom(&self.url, &snapshot.root, |key| {
                         self.source.styles.get(key).cloned()

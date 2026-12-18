@@ -11,6 +11,7 @@ pub struct Response {
     pub cached: bool,
     pub csp: Vec<String>,
     pub mime: String,
+    pub status: u16,
 }
 pub fn allowed(s: &str) -> Result<Url, String> {
     let url = Url::parse(s).map_err(|e| e.to_string())?;
@@ -75,6 +76,9 @@ fn pool(local: bool) -> &'static ureq::Agent {
             config
         };
         config
+            // Browser fetch/XHR must receive HTTP error responses as responses,
+            // not confuse a 404/500 with a network-level failure.
+            .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(14)))
             .user_agent("MeowBrowser/0.11.0")
@@ -135,6 +139,7 @@ fn fetch_inner(
                 mime,
                 cached: true,
                 csp: Vec::new(),
+                status: 200,
             });
         }
         let start = std::time::Instant::now();
@@ -170,6 +175,7 @@ fn fetch_inner(
             url = next;
             continue;
         }
+        let status = r.status().as_u16();
         let mime = r
             .headers()
             .get("content-type")
@@ -203,6 +209,7 @@ fn fetch_inner(
             url: url.into(),
             bytes,
             mime,
+            status,
         });
     }
     Err("Слишком много перенаправлений".into())
@@ -262,6 +269,7 @@ pub fn picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::{BufRead, BufReader, Write}, net::TcpListener};
     #[test]
     fn blocked_host_rejected() {
         assert!(allowed("https://doubleclick.net./").is_err())
@@ -275,9 +283,29 @@ mod tests {
             csp: Vec::new(),
             mime: "text/html; charset=windows-1251".into(),
             url: String::new(),
+            status: 200,
         };
         assert_eq!(r.text(), "Привіт")
     }
+    #[test]
+    fn fetch_preserves_http_error_status_and_body() {
+        let srv = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/missing", srv.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut conn, _) = srv.accept().unwrap();
+            let _ = BufReader::new(&conn)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .count();
+            write!(conn, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot found").unwrap();
+        });
+        let response = get(&url, None, 64).unwrap();
+        assert_eq!(response.status, 404);
+        assert_eq!(response.text(), "not found");
+        worker.join().unwrap();
+    }
+
     #[test]
     fn passive_resources_allow_cdn_but_reject_mixed_content() {
         assert_eq!(

@@ -1,5 +1,6 @@
 //! Sandboxed page scripts. A session owns one QuickJS runtime in a child process.
-//! No file, network, module loader, or native callbacks are exposed to scripts.
+//! Scripts have no direct file/socket access; fetch and XHR use a bounded,
+//! same-origin request broker in the trusted host process.
 mod process;
 pub mod sandbox;
 mod wire;
@@ -24,6 +25,8 @@ pub struct Source {
     pub html: String,
     pub base_url: String,
     pub styles: std::collections::HashMap<String, String>,
+    /// First-seen order of stylesheet URLs, including bounded @import resources.
+    pub style_order: Vec<String>,
     pub scripts: std::collections::HashMap<String, String>,
     pub csp: Vec<String>,
 }
@@ -34,6 +37,8 @@ struct WorkerSource {
     base_url: String,
     #[serde(default)]
     scripts: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    styles: Vec<(String, String)>,
     csp: Vec<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +220,127 @@ pub fn external_script_allowed(html: &str, headers: &[String], base: &str, targe
     policies_for(&dom, headers).iter().all(|policy| csp_allows_external(policy, element, &document, &resource))
 }
 
+fn csp_allows_connect(policy: &str, document: &url::Url, resource: &url::Url) -> bool {
+    let mut connect = None;
+    let mut default = None;
+    for directive in policy.split(';') {
+        let mut words = directive.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let sources: Vec<_> = words.collect();
+        match name.to_ascii_lowercase().as_str() {
+            "connect-src" if connect.is_none() => connect = Some(sources),
+            "default-src" if default.is_none() => default = Some(sources),
+            _ => {}
+        }
+    }
+    let Some(sources) = connect.or(default) else { return true };
+    if sources.iter().any(|source| source.eq_ignore_ascii_case("'none'")) {
+        return false;
+    }
+    sources.iter().any(|source| {
+        let token = source.trim();
+        if token.eq_ignore_ascii_case("'self'") { return same_origin(document, resource); }
+        if token == "*" { return true; }
+        if token.eq_ignore_ascii_case("https:") { return resource.scheme() == "https"; }
+        if token.eq_ignore_ascii_case("http:") { return resource.scheme() == "http"; }
+        if token.starts_with('\'') { return false; }
+        let (scheme, rest) = if let Some((scheme, rest)) = token.split_once("://") {
+            (Some(scheme.to_ascii_lowercase()), rest)
+        } else { (None, token) };
+        if scheme.as_deref().is_some_and(|scheme| scheme != resource.scheme()) { return false; }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority.trim_end_matches(':');
+        let (host_pattern, port_pattern) = authority.rsplit_once(':').map_or((authority, None), |(h, p)| (h, Some(p)));
+        let host = resource.host_str().unwrap_or("").to_ascii_lowercase();
+        let pattern = host_pattern.to_ascii_lowercase();
+        let host_ok = if let Some(domain) = pattern.strip_prefix("*.") {
+            host != domain && host.ends_with(&format!(".{domain}"))
+        } else { host == pattern };
+        if !host_ok { return false; }
+        if let Some(port) = port_pattern {
+            if port != "*" && resource.port().map(|v| v.to_string()).as_deref() != Some(port) { return false; }
+        }
+        path.is_empty() || resource.path().starts_with(&format!("/{path}"))
+    })
+}
+
+/// Resolve a bounded batch of same-origin GET requests on the trusted host side.
+/// The QuickJS child never receives sockets, credentials, or filesystem access.
+fn fetch_requests(
+    requests: &[NetworkRequest],
+    document_url: &str,
+    policies: &[String],
+    total_requests: &mut usize,
+    total_bytes: &mut usize,
+) -> Result<Vec<NetworkReply>, String> {
+    if requests.len() > 4 { return Err("Слишком много сетевых запросов за кадр".into()); }
+    let document = url::Url::parse(document_url).map_err(|_| "Некорректный URL документа")?;
+    let mut replies = Vec::with_capacity(requests.len());
+    for request in requests {
+        let mut reply = NetworkReply {
+            id: request.id, ok: false, status: 0, url: String::new(),
+            content_type: String::new(), body: String::new(), error: String::new(),
+        };
+        if request.id == 0 || request.url.len() > 8192 || !request.method.eq_ignore_ascii_case("GET") {
+            reply.error = "CatEngine supports bounded same-origin GET requests".into();
+            replies.push(reply);
+            continue;
+        }
+        if *total_requests >= 16 {
+            reply.error = "Лимит сетевых запросов страницы".into();
+            replies.push(reply);
+            continue;
+        }
+        let Some(target) = crate::net::resolve_resource(document_url, &request.url) else {
+            reply.error = "Недопустимый URL сетевого запроса".into();
+            replies.push(reply);
+            continue;
+        };
+        let Ok(resource) = url::Url::parse(&target) else {
+            reply.error = "Недопустимый URL сетевого запроса".into();
+            replies.push(reply);
+            continue;
+        };
+        if !same_origin(&document, &resource) {
+            reply.error = "Cross-origin fetch is not supported by CatEngine".into();
+            replies.push(reply);
+            continue;
+        }
+        if policies.iter().any(|policy| !csp_allows_connect(policy, &document, &resource)) {
+            reply.error = "Blocked by Content Security Policy".into();
+            replies.push(reply);
+            continue;
+        }
+        let remaining = 4 * 1024 * 1024usize - (*total_bytes).min(4 * 1024 * 1024);
+        let limit = remaining.min(512 * 1024);
+        if limit == 0 {
+            reply.error = "Лимит сетевого трафика страницы".into();
+            replies.push(reply);
+            continue;
+        }
+        match crate::net::fetch(&target, Some(document_url), limit as u64, false) {
+            Ok(response) => {
+                let size = response.bytes.len();
+                let body = response.text();
+                *total_bytes = (*total_bytes).saturating_add(size);
+                *total_requests += 1;
+                reply.ok = (200..300).contains(&response.status);
+                reply.status = response.status;
+                reply.url = response.url;
+                reply.body = body;
+                reply.content_type = response.mime;
+                if !reply.ok { reply.error = format!("HTTP {}", reply.status); }
+            }
+            Err(error) => {
+                *total_requests += 1;
+                reply.error = error.chars().take(256).collect();
+            }
+        }
+        replies.push(reply);
+    }
+    Ok(replies)
+}
+
 pub fn inline_script_policy(html: &str, headers: &[String]) -> (bool, bool) {
     let dom = crate::html::parse(html);
     let policies = policies_for(&dom, headers);
@@ -237,6 +363,30 @@ pub fn inline_script_policy(html: &str, headers: &[String]) -> (bool, bool) {
 struct Snapshot {
     root: Element,
     logs: Vec<String>,
+    #[serde(default)]
+    requests: Vec<NetworkRequest>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct NetworkRequest {
+    id: u32,
+    url: String,
+    method: String,
+}
+#[derive(serde::Serialize)]
+struct NetworkReply {
+    id: u32,
+    ok: bool,
+    status: u16,
+    url: String,
+    content_type: String,
+    body: String,
+    error: String,
+}
+#[derive(Debug)]
+enum WorkerAction {
+    Click(u32),
+    Timer,
+    Network(String),
 }
 pub struct Frame {
     pub completes_action: bool,
@@ -400,7 +550,7 @@ pub fn worker() -> Result<(), String> {
     })?;
     let mut previous = String::new();
     let mut tick = false;
-    let result = run(&source.html, &source.base_url, &source.csp, &source.scripts, |json, delay| {
+    let result = run(&source.html, &source.base_url, &source.csp, &source.scripts, &source.styles, |json, delay| {
         if tick && previous == json {
             send(&mut output, route, UNCHANGED, &delay.to_le_bytes()).map_err(|e| e.to_string())?;
         } else {
@@ -412,21 +562,25 @@ pub fn worker() -> Result<(), String> {
         }
         let mut next = route;
         next.seq = next.seq.checked_add(1).ok_or("IPC")?;
-        let pkt = match read(&mut input, Some(next), &[CLICK, TICK]) {
+        let pkt = match read(&mut input, Some(next), &[CLICK, TICK, NETWORK]) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
         route = next;
         tick = pkt.kind == TICK;
-        if tick {
-            return Ok(Some(-3));
+        match pkt.kind {
+            TICK => Ok(Some(WorkerAction::Timer)),
+            CLICK => {
+                let id = u32::from_le_bytes(pkt.body.try_into().map_err(|_| "IPC")?);
+                if id == 0 { return Err("IPC".into()); }
+                Ok(Some(WorkerAction::Click(id)))
+            }
+            NETWORK => Ok(Some(WorkerAction::Network(
+                String::from_utf8(pkt.body).map_err(|_| "Invalid network response encoding")?,
+            ))),
+            _ => Err("IPC".into()),
         }
-        let id = u32::from_le_bytes(pkt.body.try_into().unwrap());
-        if id == 0 {
-            return Err("IPC".into());
-        }
-        Ok(Some(i64::from(id)))
     });
     if let Err(e) = &result {
         let _ = send(&mut output, route, FAILURE, e.as_bytes());
@@ -438,7 +592,8 @@ fn run(
     base_url: &str,
     headers: &[String],
     external_scripts: &std::collections::HashMap<String, String>,
-    mut exchange: impl FnMut(&str, u32) -> Result<Option<i64>, String>,
+    external_styles: &[(String, String)],
+    mut exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
 ) -> Result<(), String> {
     let dom = crate::html::parse(src);
     let policies = policies_for(&dom, headers);
@@ -497,35 +652,40 @@ fn run(
                 .unwrap_or_else(|| e.to_string())
         };
         let init: Function = ctx.eval(include_str!("dom.js")).map_err(&error)?;
-        let dispatch: Function = init.call((json, base_url)).map_err(&error)?;
+        let style_json = serde_json::to_string(external_styles).map_err(|e| e.to_string())?;
+        let dispatch: Function = init.call((json, base_url, style_json)).map_err(&error)?;
         for script in scripts {
             ctx.eval::<(), _>(script).map_err(&error)?
         }
-        let mut action = 0;
+        let mut action = 0i64;
+        let mut network_response = String::new();
         loop {
             dispatch
-                .call::<_, ()>((action, clock.elapsed().as_secs_f64() * 1000.))
+                .call::<_, ()>((action, clock.elapsed().as_secs_f64() * 1000., network_response.as_str()))
                 .map_err(&error)?;
+            network_response.clear();
             for _ in 0..64 {
                 if !ctx.execute_pending_job() {
                     break;
                 }
             }
-            // Bound microtask bursts. A page that never yields cannot starve
-            // other tabs or keep sending new timer IPC messages indefinitely.
             if ctx.execute_pending_job() {
                 return Err("Лимит очереди микрозадач".into());
             }
             let now = clock.elapsed().as_secs_f64() * 1000.;
-            let json: String = dispatch.call((-1, now)).map_err(&error)?;
-            let delay: u32 = dispatch.call((-2, now)).map_err(&error)?;
+            let json: String = dispatch.call((-1, now, "")).map_err(&error)?;
+            let delay: u32 = dispatch.call((-2, now, "")).map_err(&error)?;
             if json.len() > 1024 * 1024 {
                 return Err("DOM больше 1 МиБ".into());
             }
-            let Some(id) = exchange(&json, delay)? else {
+            let Some(next) = exchange(&json, delay)? else {
                 break;
             };
-            action = id;
+            match next {
+                WorkerAction::Click(id) => action = i64::from(id),
+                WorkerAction::Timer => action = -3,
+                WorkerAction::Network(body) => { action = -4; network_response = body; }
+            }
             reset();
         }
         Ok(())
@@ -563,6 +723,133 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn example_com_current_external_script_renders_all_languages_and_svg() {
+        // Mirrors the current compact example.com shell and its /s.js payload.
+        let html = r#"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Example Domain</title><style>
+            html{color-scheme:light dark;background:light-dark(#eee,#222)}
+            body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}
+        </style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><a href="https://iana.org/help/example-domains">Learn more</a><script src=/s.js></script></body></html>"#;
+        let script = r#"var B = document.body, P, p;
+            B.children[0].insertAdjacentHTML("afterend", "<p lang=ar dir=rtl>هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن. هذه ليست خدمة، يُرجى تجنب الاعتماد عليها لأغراض الاختبار والمراقبة.</p><p lang=zh>该域名仅用于文档示例，无需获得许可。这并非一项服务，请勿将其用于测试和监控目的。</p><p lang=fr>L’usage de ce domaine est réservé à des exemples de documentation, sans autorisation préalable. Il ne s’agit pas d’un service ; son utilisation à des fins de test ou de surveillance est à éviter.</p><p lang=ru>Данный домен предназначен для использования в примерах документации без необходимости получения предварительного разрешения. Это не сервис; не рекомендуется его использование для тестирования и мониторинга.</p><p lang=es>Este dominio está destinado al uso en ejemplos de documentación sin necesidad de permiso. Esto no es un servicio; evitar utilizarlo para realizar pruebas y monitoreos.</p><a href=https://iana.org/help/example-domains>Learn more</a>");
+            P = [...B.querySelectorAll("p")]; P[0].lang = "en";
+            navigator.languages.some(l => p = P.find(p => p.lang == l.split("-")[0])); p = p || P[0]; B.prepend(p);
+            B.insertAdjacentHTML("afterbegin", '<style>svg{display:block;margin:-2.75em auto 0;opacity:.55}p+p{font-size:.875em;opacity:.6}</style><svg viewBox=0,0,20,20 width=44 height=44 fill=currentColor aria-hidden=true><path fill=none stroke=currentColor stroke-width=1.3 stroke-linejoin=round d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5 0-7 1"/><g transform=rotate(-6,13.6,8.3)><path id=q d="M11.5 6.6h1.8v1.8l-1 1.6-.6-.3.8-1.3h-1z"/><use href=#q x=2.4 /></g></svg>');"#;
+        let scripts = std::collections::HashMap::from([(
+            "https://example.com/s.js".to_owned(), script.to_owned(),
+        )]);
+        let mut serialized = None;
+        run(html, "https://example.com/", &[], &scripts, &[], |json, _| {
+            serialized = Some(json.to_owned());
+            Ok(None)
+        }).unwrap();
+        let snapshot: Snapshot = serde_json::from_str(&serialized.expect("initial DOM snapshot")).unwrap();
+        let page = layout::from_dom("https://example.com/", &snapshot.root, |_| None);
+        assert_eq!(page.canvas_bg, crate::css::color("#eee"), "light-dark canvas background should cover the page viewport");
+        for phrase in [
+            "documentation examples", "هذا النطاق مُخصص", "该域名仅用于文档示例",
+            "L’usage de ce domaine", "Данный домен предназначен", "Este dominio está destinado", "Learn more"
+        ] {
+            assert!(page.text.contains(phrase), "missing localized content: {phrase}; rendered: {}", page.text);
+        }
+        fn has_svg_with_stroke(blocks: &[crate::render::Block]) -> bool {
+            blocks.iter().any(|block| match &block.kind {
+                crate::render::Kind::Svg(svg) => !svg.shapes.is_empty(),
+                crate::render::Kind::Group(children) => has_svg_with_stroke(children),
+                _ => false,
+            })
+        }
+        assert!(has_svg_with_stroke(&page.blocks), "example.com's inline SVG icon should produce renderable shapes");
+    }
+
+    #[test]
+    fn fetch_and_xhr_get_responses_return_to_the_isolated_dom() {
+        let html = r#"<html><body><script>
+            fetch('/api/data').then(response => response.json()).then(data => document.body.append(' fetch:' + data.message));
+            const xhr = new XMLHttpRequest(); xhr.open('GET', '/api/xhr');
+            xhr.onload = () => document.body.append(' xhr:' + xhr.responseText); xhr.send();
+        </script></body></html>"#;
+        let mut cycles = 0;
+        let mut final_snapshot = None;
+        let replies = serde_json::to_string(&[
+            NetworkReply { id: 1, ok: true, status: 200, url: "https://example.org/api/data".into(), content_type: "application/json".into(), body: r#"{"message":"json-ok"}"#.into(), error: String::new() },
+            NetworkReply { id: 2, ok: true, status: 200, url: "https://example.org/api/xhr".into(), content_type: "text/plain".into(), body: "xhr-ok".into(), error: String::new() },
+        ]).unwrap();
+        run(html, "https://example.org/", &[], &std::collections::HashMap::new(), &[], |json, _| {
+            cycles += 1;
+            if cycles == 1 {
+                let snapshot: Snapshot = serde_json::from_str(json).unwrap();
+                assert_eq!(snapshot.requests.len(), 2);
+                assert_eq!(snapshot.requests[0].method, "GET");
+                Ok(Some(WorkerAction::Network(replies.clone())))
+            } else {
+                final_snapshot = Some(json.to_owned());
+                Ok(None)
+            }
+        }).unwrap();
+        let snapshot: Snapshot = serde_json::from_str(&final_snapshot.expect("final snapshot")).unwrap();
+        let page = layout::from_dom("https://example.org/", &snapshot.root, |_| None);
+        assert!(page.text.contains("fetch:json-ok"), "{}", page.text);
+        assert!(page.text.contains("xhr:xhr-ok"), "{}", page.text);
+        assert!(page.text.contains("xhr:xhr-ok"), "{}", page.text);
+    }
+
+    #[test]
+    fn computed_style_reads_bounded_linked_stylesheets() {
+        let html = r#"<html><head><title>before</title><link rel="stylesheet" href="/site.css"></head>
+            <body><div class="card"><p>content</p></div><script>
+            const style = getComputedStyle(document.querySelector('.card'));
+            document.title = style.display + '|' + style.color;
+            </script></body></html>"#;
+        let styles = vec![(
+            "https://example.org/site.css".to_owned(),
+            ".card { display: grid; color: #123456; }".to_owned(),
+        )];
+        let mut serialized = None;
+        run(html, "https://example.org/", &[], &std::collections::HashMap::new(), &styles, |json, _| {
+            serialized = Some(json.to_owned());
+            Ok(None)
+        }).unwrap();
+        let snapshot: Snapshot = serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
+        let page = layout::from_dom("https://example.org/", &snapshot.root, |_| None);
+        assert_eq!(page.title, "grid|#123456");
+    }
+
+    #[test]
+    fn mutation_observer_receives_bounded_dom_changes() {
+        let html = r#"<html><head><title>before</title></head><body><p id="target">one</p><script>
+            const target = document.getElementById('target');
+            const seen = [];
+            const observer = new MutationObserver(records => {
+              for (const record of records) seen.push(record.type);
+              document.title = [...new Set(seen)].sort().join(',');
+            });
+            observer.observe(target, {attributes:true, childList:true, characterData:true, subtree:true});
+            target.setAttribute('class','changed');
+            target.firstChild.textContent = 'two';
+            target.append(document.createElement('span'));
+            </script></body></html>"#;
+        let mut serialized = None;
+        run(html, "https://example.org/", &[], &std::collections::HashMap::new(), &[], |json, _| {
+            serialized = Some(json.to_owned());
+            Ok(None)
+        }).unwrap();
+        let snapshot: Snapshot = serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
+        let page = layout::from_dom("https://example.org/", &snapshot.root, |_| None);
+        assert_eq!(page.title, "attributes,characterData,childList");
+    }
+
+    #[test]
+    fn connect_csp_applies_to_fetch_and_rejects_cross_origin() {
+        let document = url::Url::parse("https://example.org/page").unwrap();
+        let same = url::Url::parse("https://example.org/api").unwrap();
+        let other = url::Url::parse("https://api.example.net/data").unwrap();
+        assert!(csp_allows_connect("connect-src 'self'", &document, &same));
+        assert!(!csp_allows_connect("connect-src 'self'", &document, &other));
+        assert!(!csp_allows_connect("default-src 'none'; connect-src 'none'", &document, &same));
+        assert!(csp_allows_connect("img-src 'none'", &document, &same));
+    }
+
     #[test]
     fn click_queued_during_timer_is_not_lost() {
         let mut s = session(

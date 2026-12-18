@@ -1,5 +1,5 @@
 //! Bounded author stylesheet cascade for the native Meow renderer.
-use crate::html::Element;
+use crate::html::{Element, Node};
 use egui::Color32;
 use std::collections::HashMap;
 pub mod geometry;
@@ -112,9 +112,17 @@ impl Style {
         }
     }
 }
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum Combinator {
+    #[default]
+    Descendant,
+    Child,
+    Adjacent,
+    Sibling,
+}
 #[derive(Debug)]
 struct Rule {
-    parts: Vec<(String, bool)>,
+    parts: Vec<(String, Combinator)>,
     priority: (u16, u16, u16),
     props: Vec<(String, String, bool)>,
 }
@@ -176,7 +184,25 @@ fn attribute(s: &str, el: &Element) -> bool {
         _=>value==right
     }
 }
-fn simple(selector: &str, el: &Element) -> bool {
+fn nth_matches(expression: &str, position: usize) -> bool {
+    if position == 0 { return false; }
+    let expression = expression.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
+    if expression == "odd" { return position % 2 == 1; }
+    if expression == "even" { return position % 2 == 0; }
+    if let Ok(value) = expression.parse::<i64>() { return value == position as i64; }
+    let Some((a, b)) = expression.split_once('n') else { return false; };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        value => match value.parse::<i64>() { Ok(value) => value, Err(_) => return false },
+    };
+    let b = if b.is_empty() { 0 } else { match b.parse::<i64>() { Ok(value) => value, Err(_) => return false } };
+    let difference = position as i64 - b;
+    if a == 0 { difference == 0 } else { difference % a == 0 && difference / a >= 0 }
+}
+
+fn simple(selector: &str, el: &Element, siblings: &[Node]) -> bool {
+    if selector.len() > 256 { return false; }
     let mut s=selector;
     while !s.is_empty() {
         let prefix=s.as_bytes()[0];
@@ -184,6 +210,45 @@ fn simple(selector: &str, el: &Element) -> bool {
             let Some(end)=s.find(']') else{return false};
             if !attribute(&s[1..end],el){return false}
             s=&s[end+1..];continue
+        }
+        if prefix==b':' {
+            let tail=&s[1..];
+            let name_end=tail.find(|c:char|!c.is_ascii_alphanumeric()&&c!='-').unwrap_or(tail.len());
+            let name=&tail[..name_end];
+            if matches!(name,"not"|"is"|"where"|"nth-child"|"nth-last-child"|"nth-of-type"|"nth-last-of-type")&&tail.as_bytes().get(name_end)==Some(&b'(') {
+                let body=&tail[name_end+1..];let(mut depth,mut quote,mut escaped)=(1usize,None,false);let mut end=None;
+                for (index,ch) in body.char_indices(){
+                    if escaped{escaped=false;continue}
+                    if ch=='\\'{escaped=true;continue}
+                    if let Some(q)=quote{if ch==q{quote=None}continue}
+                    if matches!(ch,'\''|'"'){quote=Some(ch);continue}
+                    if ch=='('{depth+=1}else if ch==')'{depth-=1;if depth==0{end=Some(index);break}}
+                }
+                let Some(end)=end else{return false};
+                let argument=body[..end].trim();if argument.is_empty(){return false}
+                if name.starts_with("nth-") {
+                    let (mut element_index,mut element_total,mut type_index,mut type_total)=(0usize,0usize,0usize,0usize);
+                    for node in siblings {
+                        if let Node::Element(sibling)=node {
+                            element_total+=1;
+                            if sibling.tag.eq_ignore_ascii_case(&el.tag) { type_total+=1; }
+                            if std::ptr::eq(sibling,el) { element_index=element_total;type_index=type_total; }
+                        }
+                    }
+                    if element_index==0 { return false; }
+                    let position=match name {
+                        "nth-child"=>element_index,
+                        "nth-last-child"=>element_total-element_index+1,
+                        "nth-of-type"=>type_index,
+                        _=>type_total-type_index+1,
+                    };
+                    if !nth_matches(argument,position){return false}
+                } else {
+                    let matched=split_top(argument,',').iter().any(|part|simple(part.trim(),el,siblings));
+                    if (name=="not"&&matched)||(name!="not"&&!matched){return false}
+                }
+                s=&tail[name_end+2+end..];continue
+            }
         }
         let start=usize::from(matches!(prefix,b'.'|b'#'|b':'));
         let next=s[start..].find(['.','#','[',':']).map_or(s.len(),|p|p+start);
@@ -195,8 +260,17 @@ fn simple(selector: &str, el: &Element) -> bool {
                 "root"=>el.tag=="html",
                 "link"|"any-link"=>matches!(el.tag.as_str(),"a"|"area")&&el.attr("href").is_some(),
                 "disabled"=>el.attr("disabled").is_some(),
+                "enabled"=>el.attr("disabled").is_none(),
+                "required"=>el.attr("required").is_some(),
+                "optional"=>el.attr("required").is_none(),
                 "checked"=>el.attr("checked").is_some()||el.attr("selected").is_some(),
                 "empty"=>el.children.is_empty(),
+                "first-child"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling)=>Some(sibling),_=>None}).next().is_some_and(|first|std::ptr::eq(first,el)),
+                "last-child"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling)=>Some(sibling),_=>None}).last().is_some_and(|last|std::ptr::eq(last,el)),
+                "only-child"=>siblings.iter().filter(|node|matches!(node,Node::Element(_))).count()==1&&siblings.iter().any(|node|matches!(node,Node::Element(sibling) if std::ptr::eq(sibling,el))),
+                "first-of-type"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag)=>Some(sibling),_=>None}).next().is_some_and(|first|std::ptr::eq(first,el)),
+                "last-of-type"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag)=>Some(sibling),_=>None}).last().is_some_and(|last|std::ptr::eq(last,el)),
+                "only-of-type"=>siblings.iter().filter(|node|matches!(node,Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag))).count()==1&&siblings.iter().any(|node|matches!(node,Node::Element(sibling) if std::ptr::eq(sibling,el))),
                 _=>false
             },
             _=>token=="*"||el.tag.eq_ignore_ascii_case(token)
@@ -205,27 +279,52 @@ fn simple(selector: &str, el: &Element) -> bool {
     }
     true
 }
-fn compounds(s:&str)->Option<Vec<(String,bool)>> {
-    if s.len()>256{return None}
-    let (mut parts,mut token,mut depth,mut quote,mut direct)=(Vec::new(),String::new(),0,None,false);
-    let flush=|token:&mut String,parts:&mut Vec<(String,bool)>,direct:&mut bool|{
-        if !token.is_empty(){parts.push((std::mem::take(token),*direct));*direct=false;}
+fn compounds(s: &str) -> Option<Vec<(String, Combinator)>> {
+    if s.len() > 256 { return None; }
+    let (mut parts, mut token, mut depth, mut quote, mut relation) =
+        (Vec::new(), String::new(), 0usize, None, Combinator::Descendant);
+    let flush = |token: &mut String, parts: &mut Vec<(String, Combinator)>, relation: &mut Combinator| {
+        if !token.is_empty() {
+            parts.push((std::mem::take(token), *relation));
+            *relation = Combinator::Descendant;
+        }
     };
-    for c in s.chars(){
-        if let Some(q)=quote {token.push(c);if c==q{quote=None}continue}
-        if depth>0&&matches!(c,'\''|'"'){quote=Some(c);token.push(c);continue}
+    for c in s.chars() {
+        if let Some(q) = quote {
+            token.push(c);
+            if c == q { quote = None; }
+            continue;
+        }
+        if depth > 0 && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            token.push(c);
+            continue;
+        }
         match c {
-            '['=>{depth+=1;token.push(c)},
-            ']' if depth>0=>{depth-=1;token.push(c)},
-            '>' if depth==0=>{flush(&mut token,&mut parts,&mut direct);if direct||parts.is_empty(){return None}direct=true;},
-            c if c.is_whitespace()&&depth==0=>flush(&mut token,&mut parts,&mut direct),
-            c if depth>0||c.is_alphanumeric()||".#-_*:".contains(c)=>token.push(c),
-            _=>return None
+            '[' | '(' => { depth += 1; token.push(c); }
+            ']' | ')' if depth > 0 => { depth -= 1; token.push(c); }
+            '>' | '+' | '~' if depth == 0 => {
+                flush(&mut token, &mut parts, &mut relation);
+                if parts.is_empty() || relation != Combinator::Descendant { return None; }
+                relation = match c {
+                    '>' => Combinator::Child,
+                    '+' => Combinator::Adjacent,
+                    _ => Combinator::Sibling,
+                };
+            }
+            c if c.is_whitespace() && depth == 0 => flush(&mut token, &mut parts, &mut relation),
+            c if depth > 0 || c.is_alphanumeric() || ".#-_*:$%".contains(c) => token.push(c),
+            _ => return None,
         }
     }
-    flush(&mut token,&mut parts,&mut direct);
-    if depth!=0||quote.is_some()||direct||parts.is_empty()||parts.len()>12{None}else{Some(parts)}
+    flush(&mut token, &mut parts, &mut relation);
+    if depth != 0 || quote.is_some() || relation != Combinator::Descendant || parts.is_empty() || parts.len() > 12 {
+        None
+    } else {
+        Some(parts)
+    }
 }
+
 fn supports_matches(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if let Some(rest) = q.strip_prefix("not ") { return !supports_matches(rest); }
@@ -237,7 +336,7 @@ fn supports_matches(query: &str) -> bool {
     match property {
         "display" => matches!(value, "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "none"),
         "position" => matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky"),
-        "color" | "background-color" | "font-size" | "font-weight" | "font-family" |
+        "color" | "background-color" | "font" | "font-size" | "font-weight" | "font-family" |
         "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" |
         "margin" | "padding" | "gap" | "border" | "border-radius" | "box-sizing" |
         "overflow" | "text-align" | "white-space" | "opacity" | "visibility" |
@@ -277,23 +376,29 @@ impl Rule {
         })
     }
     fn matches(&self, el: &Element, anc: &[&Element]) -> bool {
-        let mut parts = self.parts.iter().rev();
-        let &(ref last, mut direct) = parts.next().unwrap();
-        if !simple(last, el) {
-            return false;
-        }
-        let mut parents = anc.iter().rev();
-        for (sel, next) in parts {
-            if direct {
-                if !parents.next().is_some_and(|p| simple(sel, p)) {
-                    return false;
+        fn previous<'a>(el: &'a Element, anc: &[&'a Element]) -> Vec<&'a Element> {
+            let Some(parent) = anc.last() else { return Vec::new() };
+            let mut found = Vec::new();
+            for node in &parent.children {
+                if let Node::Element(sibling) = node {
+                    if std::ptr::eq(sibling, el) { break; }
+                    found.push(sibling);
                 }
-            } else if !parents.any(|p| simple(sel, p)) {
-                return false;
             }
-            direct = *next;
+            found
         }
-        true
+        fn visit(parts: &[(String, Combinator)], index: usize, el: &Element, anc: &[&Element]) -> bool {
+            let siblings = anc.last().map_or(&[][..], |parent| parent.children.as_slice());
+            if !simple(&parts[index].0, el, siblings) { return false; }
+            if index == 0 { return true; }
+            match parts[index].1 {
+                Combinator::Child => anc.last().is_some_and(|parent| visit(parts, index - 1, parent, &anc[..anc.len() - 1])),
+                Combinator::Descendant => (0..anc.len()).rev().any(|i| visit(parts, index - 1, anc[i], &anc[..i])),
+                Combinator::Adjacent => previous(el, anc).last().is_some_and(|sibling| visit(parts, index - 1, sibling, anc)),
+                Combinator::Sibling => previous(el, anc).iter().rev().any(|sibling| visit(parts, index - 1, sibling, anc)),
+            }
+        }
+        visit(&self.parts, self.parts.len() - 1, el, anc)
     }
 }
 impl Sheet {
@@ -443,7 +548,27 @@ impl Sheet {
         let get = |k: &str| resolved.get(k).map(String::as_str);
         let old=s.size.unwrap_or(16.);
         let root=s.root_size.unwrap_or(16.);
-        if let Some(v)=get("font-size").and_then(|v|length(v,old,root,self.viewport)){
+        let font_short = get("font").and_then(font_shorthand);
+        let font_wins = |property: &str| best.get("font").is_some_and(|(font_score, _)| {
+            best.get(property).is_none_or(|(long_score, _)| font_score >= long_score)
+        });
+        if let Some((size, style, weight, family)) = &font_short {
+            if font_wins("font-size") {
+                if let Some(v)=length(size,old,root,self.viewport) {
+                    let val=v.resolve(old);if val>=0.{s.size=Some(val.clamp(1.,192.));}
+                }
+            }
+            if font_wins("font-style") { s.italic = style.as_deref().is_some_and(|v| matches!(v,"italic"|"oblique")); }
+            if font_wins("font-weight") { s.bold = weight.as_deref().is_some_and(|v| v=="bold"||v=="bolder"||v.parse::<u16>().is_ok_and(|n|n>=600)); }
+            if font_wins("font-family") {
+                if !family.is_empty() {
+                    let v=family.as_str();
+                    let primary=v.split(',').next().unwrap_or("").trim().trim_matches(['\'', '"']);
+                    s.mono=matches!(primary,"monospace"|"ui-monospace"|"consolas"|"cascadia code"|"courier"|"courier new");
+                }
+            }
+        }
+        if let Some(v)=get("font-size").filter(|_| !font_wins("font-size")).and_then(|v|length(v,old,root,self.viewport)){
             let val=v.resolve(old);if val>=0.{s.size=Some(val.clamp(1.,192.));}
         }
         if el.tag=="html"{s.root_size=Some(s.size.unwrap_or(16.))}
@@ -501,9 +626,13 @@ impl Sheet {
         if let Some(v)=get("justify-content") { s.justify_content=match v {
             "center"=>1,"flex-end"|"end"=>2,"space-between"=>3,"space-around"=>4,"space-evenly"=>5,_=>0
         }; }
-        if let Some(v)=get("align-items") { s.align_items=match v {
+        if let Some(v)=get("align-items").or_else(|| get("place-items")) { s.align_items=match v {
             "center"=>1,"flex-end"|"end"=>2,"stretch"=>3,_=>0
         }; }
+        if let Some(v)=get("place-content") {
+            s.justify_content=match v {"center"=>1,"end"|"flex-end"=>2,"space-between"=>3,"space-around"=>4,"space-evenly"=>5,_=>s.justify_content};
+            if v=="center" { s.align_items=1; }
+        }
         let flex_shorthand=get("flex").and_then(|v| {
             let parts=css_words(v);
             match parts.as_slice() {
@@ -628,6 +757,28 @@ impl Sheet {
         }
     }
 }
+fn font_shorthand(value: &str) -> Option<(String, Option<String>, Option<String>, String)> {
+    let words = css_words(value);
+    let is_size = |word: &str| {
+        let token = word.split('/').next().unwrap_or(word).trim();
+        matches!(token, "xx-small"|"x-small"|"small"|"medium"|"large"|"x-large"|"xx-large"|"xxx-large"|"smaller"|"larger")
+            || ["px","em","rem","%","pt","pc","vw","vh","vmin","vmax","ch","ex"].iter().any(|unit| token.ends_with(unit))
+            || token.starts_with("calc(")
+    };
+    let index = words.iter().position(|word| is_size(word))?;
+    let size = words[index].split('/').next()?.to_owned();
+    let mut style = None;
+    let mut weight = None;
+    for token in &words[..index] {
+        let token = token.to_ascii_lowercase();
+        if matches!(token.as_str(), "italic"|"oblique") { style=Some(token); }
+        else if token=="bold"||token=="bolder"||token=="lighter"||token.parse::<u16>().is_ok_and(|n|(100..=900).contains(&n)) { weight=Some(token); }
+    }
+    let family = words[index+1..].join(" ");
+    if family.is_empty() { return None; }
+    Some((size,style,weight,family))
+}
+
 fn css_words(s:&str)->Vec<&str>{
     let mut out=Vec::new();let mut start=None;let mut depth=0usize;
     for (i,c) in s.char_indices(){
@@ -655,6 +806,13 @@ fn number(s: &str) -> Option<f32> {
 }
 pub fn color(v: &str) -> Option<Color32> {
     let v = v.trim();
+    // The example.com redesign uses this Color 5 function directly on the
+    // canvas background. This native renderer currently follows the light
+    // scheme; retain the light branch instead of dropping the whole value.
+    if let Some(body) = v.strip_prefix("light-dark(").and_then(|s| s.strip_suffix(')')) {
+        let choices = split_top(body, ',');
+        return choices.first().and_then(|value| color(value));
+    }
     if let Some(h) = v.strip_prefix('#') {
         if !h.is_ascii() || !matches!(h.len(), 3 | 4 | 6 | 8) {
             return None;
@@ -712,6 +870,17 @@ pub fn color(v: &str) -> Option<Color32> {
 fn color_fn(v:&str)->Option<Color32>{color(v)}
 
 #[cfg(test)]
+mod modern_color_tests {
+    use super::*;
+
+    #[test]
+    fn light_dark_color_uses_the_light_branch_in_light_renderer_mode() {
+        assert_eq!(color("light-dark(#eee, #222)"), color("#eee"));
+        assert_eq!(color("light-dark(rgb(238, 238, 238), #222)"), color("rgb(238, 238, 238)"));
+    }
+}
+
+#[cfg(test)]
 mod at_rule_tests {
     use super::*;
 
@@ -728,5 +897,103 @@ mod at_rule_tests {
         let mut sheet = Sheet::for_viewport(Viewport::new(640.0, 768.0));
         sheet.add("@container card (min-width: 800px) { .card { gap: 12px; } }");
         assert_eq!(sheet.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod modern_selector_tests {
+    use super::*;
+
+    fn element<'a>(nodes: &'a [Node], tag: &str) -> Option<&'a Element> {
+        nodes.iter().find_map(|node| match node {
+            Node::Element(el) if el.tag == tag => Some(el),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn adjacent_and_general_sibling_combinators_match_document_order() {
+        let doc = crate::html::parse("<p id='first'>one</p><p id='second'>two</p><div></div><p id='third'>three</p>");
+        let html = element(&doc.children, "html").unwrap();
+        let body = element(&html.children, "body").unwrap();
+        let paragraphs: Vec<_> = body.children.iter().filter_map(|node| match node {
+            Node::Element(el) if el.tag == "p" => Some(el),
+            _ => None,
+        }).collect();
+        let ancestors = [&doc, html, body];
+        let adjacent = Rule::new("p + p", &[("color".into(), "red".into(), false)]).unwrap();
+        let general = Rule::new("#first ~ p", &[("color".into(), "blue".into(), false)]).unwrap();
+        assert!(!adjacent.matches(paragraphs[0], &ancestors));
+        assert!(adjacent.matches(paragraphs[1], &ancestors));
+        assert!(!adjacent.matches(paragraphs[2], &ancestors));
+        assert!(!general.matches(paragraphs[0], &ancestors));
+        assert!(general.matches(paragraphs[1], &ancestors));
+        assert!(general.matches(paragraphs[2], &ancestors));
+    }
+
+    #[test]
+    fn not_is_and_where_pseudo_classes_match_compound_selectors() {
+        let doc = crate::html::parse("<div class='card primary'><p id='active'>one</p><p class='muted'>two</p></div>");
+        let html = element(&doc.children, "html").unwrap();
+        let body = element(&html.children, "body").unwrap();
+        let card = element(&body.children, "div").unwrap();
+        let paragraphs: Vec<_> = card.children.iter().filter_map(|node| match node {
+            Node::Element(el) if el.tag == "p" => Some(el),
+            _ => None,
+        }).collect();
+        let ancestors = [&doc, html, body, card];
+        let not = Rule::new("p:not(.muted)", &[("color".into(), "red".into(), false)]).unwrap();
+        let is = Rule::new(".card:is(.primary, .secondary) > p", &[("font-weight".into(), "700".into(), false)]).unwrap();
+        let where_rule = Rule::new("p:where(#active, .muted)", &[("font-style".into(), "italic".into(), false)]).unwrap();
+        assert!(not.matches(paragraphs[0], &ancestors));
+        assert!(!not.matches(paragraphs[1], &ancestors));
+        assert!(is.matches(paragraphs[0], &ancestors));
+        assert!(is.matches(paragraphs[1], &ancestors));
+        assert!(where_rule.matches(paragraphs[0], &ancestors));
+        assert!(where_rule.matches(paragraphs[1], &ancestors));
+    }
+
+    #[test]
+    fn structural_child_and_nth_selectors_match_element_siblings() {
+        let doc = crate::html::parse("<div><p id='one'>one</p><span>gap</span><p id='two'>two</p><p id='three'>three</p></div>");
+        let html = element(&doc.children, "html").unwrap();
+        let body = element(&html.children, "body").unwrap();
+        let parent = element(&body.children, "div").unwrap();
+        let paragraphs: Vec<_> = parent.children.iter().filter_map(|node| match node {
+            Node::Element(el) if el.tag == "p" => Some(el),
+            _ => None,
+        }).collect();
+        let ancestors = [&doc, html, body, parent];
+        let even_child = Rule::new("p:nth-child(2n)", &[]).unwrap();
+        let third_type = Rule::new("p:nth-of-type(3)", &[]).unwrap();
+        let last_child = Rule::new("p:last-child", &[]).unwrap();
+        let first_type = Rule::new("p:first-of-type", &[]).unwrap();
+        assert!(!even_child.matches(paragraphs[0], &ancestors));
+        assert!(even_child.matches(paragraphs[1], &ancestors));
+        assert!(third_type.matches(paragraphs[2], &ancestors));
+        assert!(last_child.matches(paragraphs[2], &ancestors));
+        assert!(first_type.matches(paragraphs[0], &ancestors));
+    }
+
+    #[test]
+    fn font_shorthand_and_adjacent_paragraph_style_are_applied() {
+        let doc = crate::html::parse("<p>first</p><p>second</p>");
+        let html = element(&doc.children, "html").unwrap();
+        let body = element(&html.children, "body").unwrap();
+        let paragraphs: Vec<_> = body.children.iter().filter_map(|node| match node {
+            Node::Element(el) if el.tag == "p" => Some(el),
+            _ => None,
+        }).collect();
+        let ancestors = [&doc, html, body];
+        let mut sheet = Sheet::default();
+        sheet.add("p + p { font: italic 700 16px/1.6 system-ui, sans-serif; }");
+        let mut first = Style::default();
+        let mut second = Style::default();
+        sheet.apply(paragraphs[0], &ancestors, &mut first);
+        sheet.apply(paragraphs[1], &ancestors, &mut second);
+        assert_eq!(first.size, None);
+        assert_eq!(second.size, Some(16.));
+        assert!(second.bold);
+        assert!(second.italic);
     }
 }

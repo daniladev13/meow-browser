@@ -136,6 +136,9 @@ impl View<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui, page: &mut Page) {
         let vp=ui.ctx().viewport_rect().size();
         super::layout::reflow(page,crate::css::Viewport::new(vp.x,vp.y));
+        if let Some(background) = page.canvas_bg {
+            ui.painter().rect_filled(ui.clip_rect(), 0., background);
+        }
         ui.spacing_mut().item_spacing.y = 5.;
         self.draw(ui, &mut page.blocks)
     }

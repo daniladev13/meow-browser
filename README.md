@@ -2,9 +2,9 @@
 
 MeowBrowser is a lightweight desktop browser written in Rust. The browser
 interface is the actual HTML/CSS/JavaScript application in `frontend/web/`,
-embedded as a full-window UI by the `tao` + `wry` shell. Each website is shown
-in a system WebView positioned in the interface's content area: WebView2 on
-Windows, WebKitGTK on Linux, and WKWebView on macOS.
+embedded as a full-window UI by the `tao` + `wry` shell. Website content is
+rendered by the selected engine in the interface's content area: the system
+WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngine.
 
 ## Features
 
@@ -12,18 +12,21 @@ Windows, WebKitGTK on Linux, and WKWebView on macOS.
   bookmarks, history, quick links, and appearance settings from `frontend/web/`.
 - Custom title bar with minimize, maximize, and close controls. The window
   remains resizable by its edges.
-- Websites use the system WebView by default; the experimental CatEngine can be
-  selected in settings. CatEngine renders simple pages itself and automatically
-  hands pages that require unsupported CSS, JavaScript, forms, responsive images,
-  or media features to the system WebView instead of leaving them broken.
+- Website rendering is selectable: the system WebView is the default; CatEngine
+  is a separate native Rust renderer with its own HTML/CSS/layout pipeline and
+  isolated QuickJS worker. When CatEngine is selected, website content stays in
+  CatEngine: unsupported features are not silently forwarded to the system
+  WebView. The browser chrome remains the existing `frontend/web/` interface.
 - Downloads are saved to the system Downloads folder without overwriting
   existing files.
 - Ad and tracker blocking: top-level navigation to listed hosts is refused, and
   an injected script blocks requests (fetch, XHR, beacons, script/img/iframe
   elements) to the same hosts and hides common ad containers. The list is
   `src/adblock/blocklist.txt`.
-- Persistent profile (cookies, local storage, website sessions and logins) in
-  the user's data directory: signing in on a site survives a browser restart.
+- Persistent profile for the platform WebView renderer (cookies, local storage,
+  website sessions and logins) in the user's data directory. CatEngine has a
+  separate, partial site-data implementation and does not yet promise cookie or
+  session parity.
 - `target=_blank` and `window.open` links open in a new tab.
 - Cat choice: Menu → Appearance → Cats switches the browser cat between the
   default orange cat (`meow.png`) and the dark cat (`meow2.png`). The window and
@@ -49,19 +52,27 @@ Windows, WebKitGTK on Linux, and WKWebView on macOS.
   without an opener.
 - No find-in-page, extensions, or downloads manager in the current `frontend/web`
   interface.
-- The Rust shell itself uses only a few MB, but total browser memory also
-  includes the system WebView2 Runtime and its renderer processes. On Windows,
-  total memory is therefore not expected to remain at 4 MB; it depends on the
-  number and complexity of open pages. The interface adds no extra runtime or
-  JavaScript/CSS framework.
+- CatEngine is still a compatibility-focused, incomplete browser engine, not a
+  drop-in Chromium/WebKit replacement. It supports bounded classic scripts, DOM
+  mutation observation, same-origin GET `fetch`/XHR, a partial CSS cascade and
+  native layout. ES modules, CORS/cross-origin fetch, POST, cookies, service
+  workers, many Web APIs and advanced layout remain unsupported; pages that rely
+  on them may still render incorrectly.
+- The system WebView remains available as the other renderer and is still used
+  for the browser chrome. Selecting CatEngine does not transfer website content
+  to that WebView as a fallback.
+- Memory limits remain explicit: the QuickJS runtime is capped at 24 MiB and the
+  isolated worker process at 192 MiB. Added compatibility paths use bounded
+  queues, node counts, stylesheet transfer, request counts, and response sizes.
 
 ## Project structure
 
 - `src/shell/` — Rust/Wry window, native website WebViews, IPC, and browser profile.
 - `frontend/web/` — active browser interface (HTML, CSS, JavaScript, and assets),
   served directly by the Rust shell.
-- `src/css/`, `src/html/`, `src/render/`, `src/javascript/` — experimental
-  CatEngine renderer and JavaScript runtime.
+- `src/css/`, `src/html/`, `src/render/`, `src/javascript/`, `src/loader.rs`,
+  `src/net/` — CatEngine's native HTML/CSS/layout engine, bounded resource loader,
+  trusted network bridge, and isolated QuickJS runtime.
 - `fixtures/` — local demonstration pages.
 - `assets/` — images used by the application.
 - `docs/` — architecture, compatibility, security, and project planning
