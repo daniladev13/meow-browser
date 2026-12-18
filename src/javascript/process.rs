@@ -145,6 +145,8 @@ impl Job {
         let mut deadline = Instant::now() + Duration::from_secs(3);
         let source = WorkerSource {
             html: self.source.html.clone(),
+            base_url: self.source.base_url.clone(),
+            scripts: self.source.scripts.clone(),
             csp: self.source.csp.clone(),
         };
         let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;

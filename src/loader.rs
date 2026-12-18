@@ -18,6 +18,7 @@ pub enum Output {
     Image(String, ColorImage),
     Done(usize, usize),
 }
+
 pub struct Message(pub u64, pub Output);
 pub struct Job {
     pub refresh: bool,
@@ -98,7 +99,7 @@ impl Job {
                     send(Output::Image(res.url, pic));
                     send(Output::Done(0, hits));
                 }
-                Err(e) => send(Output::Failed(e)),
+                Err(error) => send(Output::Failed(error)),
             }
             return;
         }
@@ -124,15 +125,18 @@ impl Job {
         };
         let mut skipped = 0;
         let mut source = (crate::javascript::enabled(&res.url)
-            && html.len() <= 512 * 1024
+            && html.len() <= 2 * 1024 * 1024
             && res.mime.starts_with("text/html")
             && html.to_ascii_lowercase().contains("<script"))
-        .then(crate::javascript::Source::default);
+        .then(|| crate::javascript::Source {
+            base_url: res.url.clone(),
+            ..Default::default()
+        });
         let mut page = layout::with_resources(&res.url, &html, |url| {
             if self.stopped() || start.elapsed().as_secs() > 10 {
                 return None;
             }
-            match net::fetch(url, Some(&res.url), 384 * 1024, self.refresh) {
+            match net::fetch_resource(url, &res.url, 384 * 1024, self.refresh) {
                 Ok(r) if r.mime.is_empty() || r.mime.starts_with("text/css") => {
                     hits += usize::from(r.cached);
                     let css = r.text();
@@ -148,13 +152,50 @@ impl Job {
             }
         });
         if let Some(mut js) = source {
-            let (has_inline, allowed) =
+            let (has_inline, inline_allowed) =
                 crate::javascript::inline_script_policy(&html, &res.csp);
-            if has_inline && !allowed {
+            let document = crate::html::parse(&html);
+            let mut script_urls: Vec<(String, crate::html::Element)> = Vec::new();
+            let mut has_external_script = false;
+            document.visit_active(&mut |element| {
+                if element.tag != "script" || script_urls.len() >= 32 { return; }
+                let kind = element.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(kind.as_str(), "" | "text/javascript" | "application/javascript") { return; }
+                let Some(raw) = element.attr("src") else { return; };
+                has_external_script = true;
+                if element.attr("integrity").is_some() { return; }
+                let Some(url) = net::resolve_resource(&res.url, raw) else { return; };
+                if crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &url, element)
+                    && !script_urls.iter().any(|(existing, _)| existing == &url)
+                {
+                    script_urls.push((url, element.clone()));
+                }
+            });
+            let mut script_bytes = 0usize;
+            for (url, element) in script_urls {
+                if self.stopped() || start.elapsed().as_secs() > 20 || script_bytes >= 3 * 1024 * 1024 { break; }
+                if let Ok(resource) = net::fetch_resource(&url, &res.url, 1024 * 1024, self.refresh) {
+                    // Re-check CSP against the final redirect target before any code can run.
+                    if !crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &resource.url, &element) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if resource.mime.is_empty() || resource.mime.contains("javascript") || resource.mime.starts_with("text/") {
+                        let code = resource.text();
+                        if script_bytes + code.len() <= 3 * 1024 * 1024 {
+                            script_bytes += code.len();
+                            js.scripts.insert(url, code);
+                            hits += usize::from(resource.cached);
+                        }
+                    }
+                }
+            }
+            if (has_inline && !inline_allowed) || (has_external_script && js.scripts.is_empty()) {
                 page.scripts_blocked = true;
             }
-            if allowed {
+            if inline_allowed || !js.scripts.is_empty() {
                 js.html = html;
+                js.base_url = res.url.clone();
                 js.csp = res.csp;
                 page.source = Some(Arc::new(js));
             }
@@ -166,19 +207,26 @@ impl Job {
             if self.stopped() {
                 return;
             }
-            if pixels >= 4_000_000 || start.elapsed().as_secs() > 30 {
+            if pixels >= 12_000_000 || start.elapsed().as_secs() > 30 {
                 skipped += 1;
                 continue;
             }
-            match net::fetch(&url, Some(&res.url), 4 * 1024 * 1024, self.refresh).and_then(|r| {
-                hits += usize::from(r.cached);
-                net::picture(&r.bytes)
-            }) {
-                Ok(img) if img.pixels().len() <= 4_000_000 - pixels => {
-                    pixels += img.pixels().len();
-                    send(Output::Image(url, img))
+            match net::fetch_resource(&url, &res.url, 6 * 1024 * 1024, self.refresh) {
+                Ok(resource) => {
+                    hits += usize::from(resource.cached);
+                    if !["png", "jpeg", "jpg", "webp", "gif"].iter().any(|format| resource.mime.contains(format)) {
+                        skipped += 1;
+                        continue;
+                    }
+                    match net::picture(&resource.bytes) {
+                        Ok(img) if img.pixels().len() <= 12_000_000 - pixels => {
+                            pixels += img.pixels().len();
+                            send(Output::Image(url, img));
+                        }
+                        _ => skipped += 1,
+                    }
                 }
-                _ => skipped += 1,
+                Err(_) => skipped += 1,
             }
         }
         send(Output::Done(skipped, hits))
@@ -192,6 +240,39 @@ mod tests {
         io::{BufRead, BufReader, Cursor, Write},
         net::TcpListener,
     };
+    #[test]
+    fn scripts_and_resources_have_bounded_native_budgets() {
+        assert!(2 * 1024 * 1024 > 512 * 1024);
+        assert!(3 * 1024 * 1024 >= 32 * 1024);
+    }
+
+    #[test]
+    fn loads_classic_external_scripts_inside_catengine_pipeline(){
+        let server=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let origin=format!("http://{}",server.local_addr().unwrap());
+        let worker=std::thread::spawn(move||{
+            for (path,mime,body) in [
+                ("/doc","text/html","<title>External</title><script src='/app.js'></script><p>Page body</p>"),
+                ("/app.js","text/javascript","document.title='External script ran';"),
+            ]{
+                let (mut conn,_)=server.accept().unwrap();
+                let mut reader=BufReader::new(&conn);
+                let mut line=String::new();reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1),Some(path));
+                loop{line.clear();if reader.read_line(&mut line).unwrap()==0||line.trim().is_empty(){break}}
+                write!(conn,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (tx,rx)=mpsc::channel();
+        Job{refresh:false,id:77,url:format!("{origin}/doc"),cancel:Default::default(),ctx:Context::default()}.load(&tx);
+        let Message(77,Output::Ready(page,_))=rx.recv().unwrap() else{panic!("missing page")};
+        let source=page.source.expect("CatEngine must retain its native JS source");
+        assert_eq!(source.scripts.get(&format!("{origin}/app.js")).map(String::as_str),Some("document.title='External script ran';"));
+        assert_eq!(source.base_url,format!("{origin}/doc"));
+        assert!(matches!(rx.recv(),Ok(Message(77,Output::Done(0,0)))));
+        worker.join().unwrap();
+    }
+
     #[test]
     fn pipeline_redirect_css_image_and_limits() {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();

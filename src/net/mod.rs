@@ -33,6 +33,20 @@ pub fn resolve(base: &str, link: &str) -> Option<String> {
     }
     allowed(url.as_str()).ok().map(Into::into)
 }
+
+/// Resolve a passive document resource. Unlike a hyperlink, a resource on an
+/// HTTPS page must not silently downgrade to HTTP. Cross-origin HTTPS assets
+/// (CDN stylesheets and images) are otherwise valid browser resources.
+pub fn resolve_resource(base: &str, link: &str) -> Option<String> {
+    let base = allowed(base).ok()?;
+    let resource = base.join(link.trim()).ok()?;
+    if resource.as_str().len() > 8192
+        || (base.scheme() == "https" && resource.scheme() != "https")
+    {
+        return None;
+    }
+    allowed(resource.as_str()).ok().map(Into::into)
+}
 fn pool(local: bool) -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
@@ -63,7 +77,7 @@ fn pool(local: bool) -> &'static ureq::Agent {
         config
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(14)))
-            .user_agent("MeowBrowser/0.7")
+            .user_agent("MeowBrowser/0.11.0")
             .build()
             .into()
     })
@@ -73,8 +87,38 @@ pub fn get(s: &str, origin: Option<&str>, limit: u64) -> Result<Response, String
     fetch(s, origin, limit, false)
 }
 pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result<Response, String> {
+    fetch_inner(s, origin, None, limit, refresh)
+}
+
+/// Fetch a passive page resource, allowing a different origin while keeping
+/// normal URL, redirect, size, mixed-content and ad-block checks in place.
+pub fn fetch_resource(
+    s: &str,
+    document: &str,
+    limit: u64,
+    refresh: bool,
+) -> Result<Response, String> {
+    let document = allowed(document)?;
+    let resource = allowed(s)?;
+    if document.scheme() == "https" && resource.scheme() != "https" {
+        return Err("Небезопасный HTTP-ресурс на HTTPS-странице".into());
+    }
+    fetch_inner(s, None, Some(document.as_str()), limit, refresh)
+}
+
+fn fetch_inner(
+    s: &str,
+    origin: Option<&str>,
+    referrer: Option<&str>,
+    limit: u64,
+    refresh: bool,
+) -> Result<Response, String> {
     let mut url = allowed(s)?;
     let site = origin.map(allowed).transpose()?;
+    let mut referer = referrer.map(allowed).transpose()?;
+    if let Some(value) = &mut referer {
+        value.set_fragment(None);
+    }
     for _ in 0..=6 {
         if site.as_ref().is_some_and(|o| o.origin() != url.origin()) {
             return Err("Внешний источник ресурса".into());
@@ -97,7 +141,13 @@ pub fn fetch(s: &str, origin: Option<&str>, limit: u64, refresh: bool) -> Result
         let local = matches!(request.host(), Some(url::Host::Domain("localhost")))
             | matches!(request.host(),Some(url::Host::Ipv4(a)) if a.is_loopback())
             | matches!(request.host(),Some(url::Host::Ipv6(a)) if a.is_loopback());
-        let req = pool(local).get(request.as_str());
+        let mut req = pool(local)
+            .get(request.as_str())
+            .header("Accept", "*/*")
+            .header("Accept-Language", "en-US,en;q=0.9,uk;q=0.8,ru;q=0.7");
+        if let Some(value) = &referer {
+            req = req.header("Referer", value.as_str());
+        }
         let req = if refresh {
             req.header("Cache-Control", "no-cache")
         } else {
@@ -227,6 +277,19 @@ mod tests {
             url: String::new(),
         };
         assert_eq!(r.text(), "Привіт")
+    }
+    #[test]
+    fn passive_resources_allow_cdn_but_reject_mixed_content() {
+        assert_eq!(
+            resolve_resource("https://example.org/page", "https://cdn.example.net/site.css"),
+            Some("https://cdn.example.net/site.css".into())
+        );
+        assert_eq!(
+            resolve_resource("https://example.org/page", "/assets/site.css"),
+            Some("https://example.org/assets/site.css".into())
+        );
+        assert_eq!(resolve_resource("https://example.org/", "http://cdn.example.net/a.png"), None);
+        assert_eq!(resolve_resource("https://example.org/", "data:image/png;base64,AA=="), None);
     }
     #[test]
     fn schemes() {

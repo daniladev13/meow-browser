@@ -226,6 +226,27 @@ fn compounds(s:&str)->Option<Vec<(String,bool)>> {
     flush(&mut token,&mut parts,&mut direct);
     if depth!=0||quote.is_some()||direct||parts.is_empty()||parts.len()>12{None}else{Some(parts)}
 }
+fn supports_matches(query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if let Some(rest) = q.strip_prefix("not ") { return !supports_matches(rest); }
+    if let Some(parts) = q.split_once(" and ") { return supports_matches(parts.0) && supports_matches(parts.1); }
+    if let Some(parts) = q.split_once(" or ") { return supports_matches(parts.0) || supports_matches(parts.1); }
+    let inner = q.trim().strip_prefix('(').and_then(|v| v.strip_suffix(')')).unwrap_or(q.trim());
+    let Some((property, value)) = inner.split_once(':') else { return false; };
+    let property = property.trim(); let value = value.trim();
+    match property {
+        "display" => matches!(value, "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "none"),
+        "position" => matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky"),
+        "color" | "background-color" | "font-size" | "font-weight" | "font-family" |
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" |
+        "margin" | "padding" | "gap" | "border" | "border-radius" | "box-sizing" |
+        "overflow" | "text-align" | "white-space" | "opacity" | "visibility" |
+        "flex" | "flex-direction" | "flex-wrap" | "flex-grow" | "flex-shrink" |
+        "justify-content" | "align-items" | "grid-template-columns" => !value.is_empty(),
+        _ => false,
+    }
+}
+
 fn resolve_vars(value:&str,vars:&HashMap<String,String>,depth:u8)->Option<String>{
     if depth>=8||value.len()>4096{return None}
     let Some(start)=value.find("var(") else{return Some(value.to_owned())};
@@ -315,8 +336,25 @@ impl Sheet {
                     depth -= 1;
                     if depth == 0 {
                         cursor = i + 1;
-                        if let Some(query)=header.strip_prefix("@media") {
+                        let at_rule=header.to_ascii_lowercase();
+                        if let Some(query)=at_rule.strip_prefix("@media") {
                             if geometry::media_matches(query,self.viewport){self.add_inner(&clean[begin..i],level+1)}
+                            continue;
+                        }
+                        if let Some(query)=at_rule.strip_prefix("@supports") {
+                            if supports_matches(query){self.add_inner(&clean[begin..i],level+1)}
+                            continue;
+                        }
+                        if let Some(query)=at_rule.strip_prefix("@container") {
+                            // Container geometry is not part of the current layout tree;
+                            // viewport width is the least surprising bounded approximation.
+                            if let Some(start)=query.find('(') {
+                                if geometry::media_matches(&query[start..],self.viewport){self.add_inner(&clean[begin..i],level+1)}
+                            }
+                            continue;
+                        }
+                        if at_rule.starts_with("@layer") {
+                            self.add_inner(&clean[begin..i],level+1);
                             continue;
                         }
                         if header.starts_with('@') {continue;}
@@ -421,8 +459,8 @@ impl Sheet {
             .or(s.bg);
         match get("display") {
             Some("none") => s.hidden = true,
-            Some("flex") => { s.display = DisplayMode::Flex; s.block = Some(true); }
-            Some("grid") => { s.display = DisplayMode::Grid; s.block = Some(true); }
+            Some("flex" | "inline-flex") => { s.display = DisplayMode::Flex; s.block = Some(true); }
+            Some("grid" | "inline-grid") => { s.display = DisplayMode::Grid; s.block = Some(true); }
             Some("block" | "list-item") => { s.display = DisplayMode::Flow; s.block = Some(true); }
             Some("inline" | "inline-block") => s.block = Some(false),
             _ => {}
@@ -498,7 +536,7 @@ impl Sheet {
         if let Some(v)=get("position") {
             match v {
                 "static"=>s.position=Position::Static,
-                "relative"=>s.position=Position::Relative,
+                "relative" | "sticky"=>s.position=Position::Relative,
                 "absolute"=>s.position=Position::Absolute,
                 "fixed"=>s.position=Position::Fixed,
                 _=>{}
@@ -672,3 +710,23 @@ pub fn color(v: &str) -> Option<Color32> {
     ))
 }
 fn color_fn(v:&str)->Option<Color32>{color(v)}
+
+#[cfg(test)]
+mod at_rule_tests {
+    use super::*;
+
+    #[test]
+    fn supports_and_container_rules_are_kept_when_conditions_match() {
+        let viewport = Viewport::new(1024.0, 768.0);
+        let mut sheet = Sheet::for_viewport(viewport);
+        sheet.add("@supports (display: grid) { .grid { display: grid; } }\n@container card (min-width: 800px) { .card { gap: 12px; } }");
+        assert_eq!(sheet.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_container_condition_is_not_applied() {
+        let mut sheet = Sheet::for_viewport(Viewport::new(640.0, 768.0));
+        sheet.add("@container card (min-width: 800px) { .card { gap: 12px; } }");
+        assert_eq!(sheet.len(), 0);
+    }
+}

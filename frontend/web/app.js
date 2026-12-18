@@ -49,6 +49,7 @@ Object.assign(translations.ru,{
  'The experimental renderer may not fully display some websites':'Экспериментальный движок может отображать сайты неполно'
 })
 Object.assign(translations.en,{
+ 'Коты':'Cats','Выберите кота в браузере':'Choose the cat shown in the browser','Рыжий':'Orange','Чёрный':'Black',
  'Руководство по стилю':'Style guide',
  'Быстрые действия':'Quick actions',
  'Библиотека':'Library',
@@ -57,13 +58,16 @@ Object.assign(translations.en,{
 Object.assign(translations.ru,{
  'Back to Meow':'К продукту'
 })
-const defaults={theme:'Светлая',engine:'Google',lang:'en',renderer:'webview',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:false}
+const defaults={theme:'Светлая',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:false}
+const cats={orange:'meow.png',black:'meow2.png'}
 const initial=[['Google','https://google.com'],['YouTube','https://youtube.com'],['GitHub','https://github.com'],['Википедия','https://ru.wikipedia.org']].map(([name,url])=>({name,url}))
 function read(k,f){try{return JSON.parse(localStorage.getItem('meow.'+k))??f}catch{return f}}
 function save(k,v){try{localStorage.setItem('meow.'+k,JSON.stringify(v))}catch{notify('Сохранение недоступно')}}
 const savedPrefs=read('prefs',{})
 let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options
+if(!cats[prefs.cat])prefs.cat=defaults.cat
 function tr(value){return translations[prefs.lang]?.[value]||value}
+function catSrc(){return cats[prefs.cat]||cats.orange}
 const routes={newtab:['New Tab','plus'],settings:['Настройки','sliders'],'settings/appearance':['Внешний вид','theme'],'settings/search':['Поисковая система','find'],'settings/engine':['Page renderer','globe'],'settings/privacy':['Конфиденциальность','shield'],history:['История','clock'],bookmarks:['Закладки','bookmark'],about:['О Meow','about'],guide:['Руководство по стилю','about'],engine:['Meow Engine','globe'],js:['JavaScript Lab','sliders']}
 const home='meow://newtab',current=()=>t.entries[t.pos],route=u=>u.slice(7),title=u=>tr(routes[route(u)]?.[0]||host(u)||'Страница не найдена')
 const staticText=new WeakMap(),staticAttrs=new WeakMap()
@@ -96,7 +100,7 @@ function host(u){try{return /^https?:/.test(u)?new URL(u).hostname.replace(/^www
 function displayAddress(u){return u.startsWith('meow://')?'':u}
 function updatePageIndicator(u){
  const local=u.startsWith('meow://'),indicator=$('info')
- indicator.innerHTML=local?'<img src="meow.png" alt="">':icon('globe')
+ indicator.innerHTML=local?'<img src="'+catSrc()+'" alt="">':icon('globe')
  indicator.classList.toggle('local',local)
  indicator.title=tr(local?'Локальная страница Meow':'О странице')
  indicator.setAttribute('aria-label',indicator.title)
@@ -171,9 +175,9 @@ function renderTabs(){
   n.classList.toggle('active',x===t);n.classList.toggle('pinned',!!x.pinned)
   n.setAttribute('aria-current',x===t?'page':'false')
   const displayed=x.titleURL===u&&x.pageTitle?x.pageTitle:title(u)
-  if(n.url!==u||n.pin!==x.pinned||n.displayed!==displayed){
-   n.url=u;n.pin=x.pinned;n.displayed=displayed
-   b.innerHTML=x.pinned?icon('pin'):u===home?'<img src="meow.png" draggable="false" alt="">':icon(routes[route(u)]?.[1]||'globe')
+  if(n.url!==u||n.pin!==x.pinned||n.displayed!==displayed||n.cat!==catSrc()){
+   n.url=u;n.pin=x.pinned;n.displayed=displayed;n.cat=catSrc()
+   b.innerHTML=x.pinned?icon('pin'):u===home?'<img src="'+catSrc()+'" draggable="false" alt="">':icon(routes[route(u)]?.[1]||'globe')
    el(b,'span','',displayed);b.title=displayed;b.setAttribute('aria-label',b.title)
   }
   n.classList.toggle('internal',u.startsWith('meow://'))
@@ -210,8 +214,13 @@ function visit(v){
  if(u!==current()){t.entries.splice(++t.pos,Infinity,u)}
  t.draft='';draw()
 }
+function applyCat(){
+ const src=catSrc(),logo=$('logo'),fav=document.querySelector('link[rel~="icon"]')
+ if(logo&&logo.getAttribute('src')!==src)logo.setAttribute('src',src)
+ if(fav&&fav.getAttribute('href')!==src)fav.setAttribute('href',src)
+}
 function apply(){
- applyLocale()
+ applyLocale();applyCat()
  document.documentElement.classList.toggle('dark',prefs.theme==='Тёмная'||prefs.theme==='Системная'&&matchMedia('(prefers-color-scheme: dark)').matches)
  desktop?.caption?.(document.documentElement.classList.contains('dark'));document.documentElement.classList.toggle('still',!prefs.motion);$('home').hidden=!prefs.home;$('links').hidden=!prefs.links
  $('extra').title=tr('Поиск ·')+' '+prefs.engine
@@ -267,7 +276,7 @@ function filterField(parent){
 }
 function aboutPage(){
  const shell=el(page,'div','about-page'),mark=el(shell,'img','about-logo')
- mark.src='meow.png';mark.alt='Meow'
+ mark.src=catSrc();mark.alt='Meow'
  el(shell,'h1','','Meow Browser')
  el(shell,'p','about-build','0.11.0 · Build 11')
  button(shell,'Руководство по стилю','',()=>visit('meow://guide'),'primary about-guide')
@@ -282,11 +291,11 @@ function guidePage(){
 }
 function settings(r){
  let shell=el(page,'div','shell'),rail=el(shell,'div','rail'),body=el(shell,'div','body')
- let brand=el(rail,'div','rail-brand'),mark=el(brand,'img');mark.src='meow.png';mark.alt='';el(brand,'span','','Meow')
+ let brand=el(rail,'div','rail-brand'),mark=el(brand,'img');mark.src=catSrc();mark.alt='';el(brand,'span','','Meow')
  for(let key of ['settings','settings/appearance','settings/search','settings/engine','settings/privacy','about']){
  let [name,i]=routes[key],item=button(rail,key==='settings'?'Основные':name,i,()=>visit('meow://'+key),key===r?'chosen':'')
  if(key==='settings'){
-  const logo=document.createElement('img');logo.src='meow.png';logo.alt='';logo.className='rail-icon'
+  const logo=document.createElement('img');logo.src=catSrc();logo.alt='';logo.className='rail-icon'
   item.querySelector('svg')?.replaceWith(logo)
  }
  }
@@ -296,6 +305,7 @@ function settings(r){
  ['settings','restore','Восстанавливать вкладки','Открывать последнюю сессию при запуске'],
  ['settings','lang','Язык','Язык интерфейса браузера',['en','ru']],
  ['settings/appearance','theme','Тема','Цвет окна и внутренних страниц',['Светлая','Тёмная','Системная']],
+ ['settings/appearance','cat','Коты','Выберите кота в браузере',['orange','black']],
  ['settings/appearance','motion','Отклик кнопок','Плавная подсветка при наведении и нажатии'],
  ['settings/appearance','tabMotion','Анимация вкладок','Плавное открытие и закрытие'],
  ['settings/appearance','links','Быстрые ссылки','Показывать под строкой поиска'],
@@ -316,7 +326,7 @@ function settings(r){
  if(values){
   control=el(row,'select')
   for(let v of values){
-   const label=k==='lang'?(v==='en'?'English':'Русский'):k==='renderer'?(v==='webview'?'WebView engine':'Experimental CatEngine'):v
+   const label=k==='lang'?(v==='en'?'English':'Русский'):k==='renderer'?(v==='webview'?'WebView engine':'Experimental CatEngine'):k==='cat'?(v==='orange'?'Рыжий':'Чёрный'):v
    const option=el(control,'option','',label);option.value=v
   }
   control.value=prefs[k];control.onchange=()=>change(control.value)
@@ -330,6 +340,7 @@ function settings(r){
    nativeSend({cmd:'settings',lang:value})
    draw();return
   }
+  if(k==='cat'){draw();return}
   if(k==='renderer'){
    draw()
    if(value==='catengine')notify('Экспериментальный движок может отображать сайты неполно')
@@ -592,6 +603,9 @@ window.meowBrowserCommand=command=>{
  else if(command==='back')$('back').click()
  else if(command==='forward')$('forward').click()
  else if(command==='reopen')reopen()
+ else if(command==='bookmark')$('fav').click()
+ else if(command==='home')visit(home)
+ else if(/^tab:[1-9]$/.test(command)){const n=+command[4];switchTab(n===9?tabs[tabs.length-1]:tabs[n-1]||t)}
  else if(command==='address'){a.focus();a.select()}
  else if(command==='next'||command==='previous')switchTab(tabs[(tabs.indexOf(t)+(command==='next'?1:-1)+tabs.length)%tabs.length])
 }

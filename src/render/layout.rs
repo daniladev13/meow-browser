@@ -70,6 +70,44 @@ fn parse_svg(root:&Element)->SvgImage{
     SvgImage{width,height,view_box,shapes}
 }
 
+fn srcset_choice(raw:&str,viewport_width:f32)->Option<&str>{
+    let mut widths=Vec::new();let mut densities=Vec::new();
+    for candidate in raw.split(',').take(32){
+        let mut parts=candidate.split_ascii_whitespace();
+        let Some(url)=parts.next().filter(|value|!value.is_empty()) else{continue};
+        let descriptor=parts.next().unwrap_or("1x");
+        if parts.next().is_some(){continue}
+        if let Some(value)=descriptor.strip_suffix('w').and_then(|v|v.parse::<u32>().ok()).filter(|v|*v>0){
+            widths.push((value,url));
+        }else if let Some(value)=descriptor.strip_suffix('x').and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.){
+            densities.push((value,url));
+        }else if descriptor=="1x"{densities.push((1.,url));}
+    }
+    if !widths.is_empty(){
+        widths.sort_by_key(|(width,_)|*width);
+        let target=viewport_width.max(1.).ceil() as u32;
+        return widths.iter().find(|(width,_)|*width>=target).or_else(||widths.last()).map(|(_,url)|*url);
+    }
+    densities.sort_by(|a,b|a.0.total_cmp(&b.0));
+    densities.iter().find(|(density,_)|*density>=1.).or_else(||densities.last()).map(|(_,url)|*url)
+}
+fn image_source(el:&Element,path:&[&Element],base:&str,viewport:crate::css::Viewport)->Option<String>{
+    if let Some(picture)=path.iter().rev().find(|parent|parent.tag=="picture"){
+        for node in &picture.children{
+            let Node::Element(source)=node else{continue};
+            if source.tag!="source"{continue}
+            let media=source.attr("media").unwrap_or("");
+            if !crate::css::geometry::media_matches(media,viewport){continue}
+            let kind=source.attr("type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !kind.is_empty()&&!matches!(kind.as_str(),"image/png"|"image/jpeg"|"image/jpg"|"image/webp"|"image/gif") {continue}
+            let raw=source.attr("srcset").and_then(|value|srcset_choice(value,viewport.width)).or_else(||source.attr("src"));
+            if let Some(url)=raw.and_then(|value|net::resolve_resource(base,value)){return Some(url)}
+        }
+    }
+    let raw=el.attr("srcset").and_then(|value|srcset_choice(value,viewport.width)).or_else(||el.attr("src"));
+    raw.and_then(|value|net::resolve_resource(base,value))
+}
+
 struct Builder {
     base: String,
     sheet: Sheet,
@@ -302,9 +340,9 @@ impl Builder {
             }
             "img" => {
                 let alt = el.attr("alt").unwrap_or("").to_string();
-                if let Some(src) = el.attr("src").and_then(|u| net::resolve(&self.base, u)) {
+                if let Some(src) = image_source(el,path,&self.base,self.page.viewport) {
                     self.flush();
-                    if self.page.images.len() < 18 && !self.page.images.contains(&src) {
+                    if self.page.images.len() < 48 && !self.page.images.contains(&src) {
                         self.page.images.push(src.clone())
                     }
                     self.blocks.push(Block {
@@ -490,20 +528,107 @@ pub fn with_resources(url:&str,source:&str,fetch:impl FnMut(&str)->Option<String
 pub fn from_dom(url:&str,doc:&Element,fetch:impl FnMut(&str)->Option<String>)->Page{
     collect(url,doc.clone(),fetch)
 }
+fn parse_import(statement:&str)->Option<(String,String)>{
+    let mut rest=statement.trim().strip_prefix("@import")?.trim();
+    let target;
+    if let Some(after)=rest.strip_prefix("url("){
+        let end=after.find(')')?;
+        target=after[..end].trim().trim_matches(['\'', '"']).to_owned();
+        rest=after[end+1..].trim();
+    }else if let Some(quote)=rest.chars().next().filter(|c|matches!(c,'\''|'"')){
+        let end=rest[1..].find(quote)?+1;
+        target=rest[1..end].to_owned();
+        rest=rest[end+1..].trim();
+    }else{return None}
+    if target.is_empty(){return None}
+    // CSS cascade layers and supports() qualifiers are not implemented yet;
+    // fetch the resource and preserve any remaining media condition.
+    let mut media=String::new();let mut tail=rest;
+    while !tail.is_empty(){
+        if tail.starts_with("layer(")||tail.starts_with("supports("){
+            let open=tail.find('(')?;let mut depth=0usize;let mut close=None;
+            for (i,c) in tail[open..].char_indices(){if c=='('{depth+=1}else if c==')'{depth=depth.saturating_sub(1);if depth==0{close=Some(open+i+1);break}}}
+            let Some(close)=close else{return None};
+            tail=tail[close..].trim_start();
+        }else{media=tail.to_owned();break}
+    }
+    Some((target,media))
+}
+fn combined_media(parent:&str,child:&str)->String{
+    let parent=parent.trim();let child=child.trim();
+    match (parent.is_empty(),child.is_empty()){
+        (true,true)=>String::new(),(true,false)=>child.to_owned(),(false,true)=>parent.to_owned(),
+        (false,false)=>{
+            let parents:Vec<_>=parent.split(',').map(str::trim).filter(|v|!v.is_empty()).collect();
+            let children:Vec<_>=child.split(',').map(str::trim).filter(|v|!v.is_empty()).collect();
+            let mut combined=Vec::new();
+            for parent in parents { for child in &children { combined.push(format!("{parent} and {child}")); } }
+            combined.join(", ")
+        }
+    }
+}
+fn expand_imports(
+    css:&str,base:&str,media:&str,fetch:&mut impl FnMut(&str)->Option<String>,
+    out:&mut Vec<(String,String)>,count:&mut usize,bytes:&mut usize,depth:u8,
+){
+    if depth>=5||*count>=16||*bytes>=2*1024*1024{return}
+    let mut rest=css.trim_start();
+    loop{
+        if rest.starts_with("@charset"){
+            let Some(end)=rest.find(';') else{break};rest=rest[end+1..].trim_start();continue;
+        }
+        if !rest.starts_with("@import"){break}
+        let mut quote=None;let mut parens=0usize;let mut end=None;
+        for (i,c) in rest.char_indices(){
+            if let Some(q)=quote{if c==q{quote=None};continue}
+            if matches!(c,'\''|'"'){quote=Some(c)}else if c=='(' {parens+=1}else if c==')'{parens=parens.saturating_sub(1)}else if c==';'&&parens==0{end=Some(i);break}
+        }
+        let Some(end)=end else{break};
+        if let Some((target,condition))=parse_import(&rest[..end]){
+            if let Some(url)=net::resolve_resource(base,&target){
+                *count+=1;
+                if let Some(imported)=fetch(&url){
+                    if imported.len()<=2*1024*1024-*bytes{
+                        expand_imports(&imported,&url,&combined_media(media,&condition),fetch,out,count,bytes,depth+1);
+                    }
+                }
+            }
+        }
+        rest=rest[end+1..].trim_start();
+        if *count>=16||*bytes>=2*1024*1024{break}
+    }
+    if !rest.trim().is_empty()&&*bytes<2*1024*1024{
+        let remaining=2*1024*1024-*bytes;
+        let end=if rest.len()>remaining{rest.char_indices().map(|(i,_)|i).take_while(|i|*i<=remaining).last().unwrap_or(0)}else{rest.len()};
+        let value=&rest[..end];
+        *bytes+=value.len();
+        out.push((media.to_owned(),value.to_owned()));
+    }
+}
 fn collect(url:&str,doc:Element,mut fetch:impl FnMut(&str)->Option<String>)->Page{
     let mut base=None;
     doc.visit_active(&mut |e|{if e.tag=="base"&&base.is_none(){base=e.attr("href").and_then(|v|net::resolve(url,v))}});
     let base=base.unwrap_or_else(||url.into());
-    let mut sheets=Vec::new();let mut count=0;let mut bytes=0;
-    doc.visit_active(&mut |e|{
-        if sheets.len()>=64||bytes>=2*1024*1024{return}
-        let media=e.attr("media").unwrap_or("").to_owned();
-        let value=if e.tag=="style"{Some(e.text())}
-        else if e.tag=="link"&&count<4&&e.attr("rel").is_some_and(|v|v.split_ascii_whitespace().any(|r|r.eq_ignore_ascii_case("stylesheet"))){
-            if let Some(h)=e.attr("href").and_then(|v|net::resolve(&base,v)){count+=1;fetch(&h)}else{None}
-        }else{None};
-        if let Some(css)=value{if css.len()<=2*1024*1024-bytes{bytes+=css.len();sheets.push((media,css));}}
+    let mut sources=Vec::new();let mut links=0;
+    doc.visit_active(&mut |element|{
+        if sources.len()>=64{return}
+        let media=element.attr("media").unwrap_or("").to_owned();
+        if element.tag=="style"{sources.push((media,Some(element.text()),base.clone()));}
+        else if element.tag=="link"&&links<24&&element.attr("rel").is_some_and(|v|v.split_ascii_whitespace().any(|r|r.eq_ignore_ascii_case("stylesheet"))){
+            if let Some(url)=element.attr("href").and_then(|value|net::resolve_resource(&base,value)){
+                links+=1;sources.push((media,None,url));
+            }
+        }
     });
+    let mut sheets=Vec::new();let mut count=0;let mut bytes=0;
+    for (media,inline,source_url) in sources{
+        if bytes>=2*1024*1024||sheets.len()>=96{break}
+        let css=if let Some(inline)=inline{Some(inline)}else{fetch(&source_url)};
+        if let Some(css)=css{
+            if css.len()>2*1024*1024-bytes{continue}
+            expand_imports(&css,&source_url,&media,&mut fetch,&mut sheets,&mut count,&mut bytes,0);
+        }
+    }
     let input=std::sync::Arc::new(StyleInput{doc,base,sheets});
     build_input(url,input,crate::css::Viewport::default())
 }
@@ -519,15 +644,23 @@ fn build_input(url:&str,input:std::sync::Arc<StyleInput>,viewport:crate::css::Vi
     b.page.blocks=b.blocks;
     // A bounded union lets initially hidden responsive images become visible
     // without any new network request on the UI thread.
-    fn images(el:&Element,base:&str,urls:&mut Vec<String>){
-        if urls.len()>=18||matches!(el.tag.as_str(),"template"|"head"|"script"|"iframe"|"object"|"svg")
+    fn images<'a>(
+        el: &'a Element,
+        path: &mut Vec<&'a Element>,
+        base: &str,
+        viewport: crate::css::Viewport,
+        urls: &mut Vec<String>
+    ) {
+        if urls.len()>=48||matches!(el.tag.as_str(),"template"|"head"|"script"|"iframe"|"object"|"svg")
             ||adblock::is_ad_element(el.attr("id"),el.attr("class")) {return}
         if el.tag=="img"&&!el.attrs.contains_key("hidden")
-            && let Some(u)=el.attr("src").and_then(|v|net::resolve(base,v))
-            && !urls.contains(&u){urls.push(u)}
-        for n in &el.children{if let Node::Element(e)=n{images(e,base,urls)}}
+            && let Some(url)=image_source(el,path,base,viewport)
+            && !urls.contains(&url){urls.push(url)}
+        path.push(el);
+        for n in &el.children{if let Node::Element(child)=n{images(child,path,base,viewport,urls)}}
+        path.pop();
     }
-    images(&input.doc,&input.base,&mut b.page.images);
+    images(&input.doc,&mut Vec::new(),&input.base,viewport,&mut b.page.images);
     b.page.style_input=Some(input);b.page
 }
 /// Recascade retained styles and DOM; preserve the trusted worker's state/source.
@@ -549,6 +682,29 @@ pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responsive_images_select_srcset_and_picture_sources(){
+        assert_eq!(srcset_choice("/small.png 480w, /medium.png 1024w, /large.png 1600w",1024.),Some("/medium.png"));
+        let page=build_page("https://example.org/dir/",r#"
+          <picture><source type="image/webp" media="(min-width: 800px)" srcset="/wide.webp 1280w">
+          <source type="image/jpeg" srcset="/fallback.jpg 1x"><img src="/default.jpg" srcset="/small.jpg 480w, /large.jpg 1280w" alt="cat"></picture>
+        "#);
+        assert_eq!(page.images,["https://example.org/wide.webp"]);
+        let image=page.blocks.iter().find_map(|block|match &block.kind{Kind::Image{src,..}=>Some(src.as_str()),_=>None}).unwrap();
+        assert_eq!(image,"https://example.org/wide.webp");
+    }
+
+    #[test]
+    fn imported_stylesheets_are_loaded_before_the_parent_sheet(){
+        let page=with_resources("https://example.org/css/page.html",r#"<link rel="stylesheet" href="main.css"><p class="target">CSS import</p>"#,|url|{
+            if url.ends_with("/main.css"){Some("@import url('theme.css'); .target { color: blue; }".into())}
+            else if url.ends_with("/theme.css"){Some(".target { color: red; }".into())}
+            else{None}
+        });
+        assert_eq!(page.blocks[0].runs[0].style.fg,crate::css::color("blue"));
+        assert_eq!(page.rules,2);
+    }
 
     #[test]
     fn builds_blocks_and_links() {

@@ -55,7 +55,7 @@ const MAX_CATENGINE_FRAME: usize = 64 * 1024 * 1024;
 const INJECT: &str = include_str!("inject.js");
 const COMMON: &str = include_str!("ui/common.js");
 const PAGE_TRANSITION: &str = r#"
-(()=>{const enter=()=>{if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
+(()=>{if(window.top!==window)return;const enter=()=>{if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
  document.documentElement?.animate?.([{opacity:0},{opacity:1}],{duration:190,easing:'ease-out'})};
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',enter,{once:true});else enter()})();
 "#;
@@ -268,7 +268,11 @@ fn prelude(profile: &Profile) -> String {
         "engine": profile.settings.engine,
         "version": env!("CARGO_PKG_VERSION"),
     });
-    format!("window.meowSettings={settings};\n{COMMON}")
+    // Только внутренние страницы Meow: на обычных сайтах не должно появляться ни наших глобалов
+    // (`M`, `meowSettings`), ни атрибутов data-theme/data-lang на <html>: они ломают CSS сайтов.
+    format!(
+        "if(location.protocol==='meow:'||location.hostname==='meow.localhost'){{\nwindow.meowSettings={settings};\n{COMMON}\n}}"
+    )
 }
 
 fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
@@ -300,6 +304,10 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
         "meow.png" => (
             "image/png",
             include_bytes!("../../frontend/web/meow.png").as_slice().into(),
+        ),
+        "meow2.png" => (
+            "image/png",
+            include_bytes!("../../frontend/web/meow2.png").as_slice().into(),
         ),
         "guide.html" => (
             "text/html; charset=utf-8",
@@ -619,6 +627,11 @@ impl App {
             .with_bounds(rect(x, y, width, height))
             .with_visible(false)
             .with_hotkeys_zoom(true)
+            // F12 / Ctrl+Shift+I и «Просмотр кода» в меню страницы.
+            .with_devtools(true)
+            // На Windows wry при включённом clipboard молча разрешает сайтам чтение буфера,
+            // поэтому включаем только там, где это лишь разрешает execCommand copy/paste.
+            .with_clipboard(cfg!(target_os = "linux"))
             .with_initialization_script(script)
             .with_url(url)
             .with_navigation_handler(move |url| match util::navigation(&url) {
@@ -782,13 +795,15 @@ impl App {
             return;
         };
         self.active = active_id;
+        // Renderer selection is authoritative: CatEngine-owned navigations never
+        // silently switch to the platform WebView, including unsupported pages.
         self.active_cat_engine = renderer == "catengine" && is_catengine_url(url);
         self.cat_engine_epoch = epoch;
         self.active_remote = !self.active_cat_engine
-            && renderer != "catengine"
             && !url.is_empty()
             && is_web_url(url)
-            && matches!(util::navigation(url), Nav::Allow);
+            && matches!(util::navigation(url), Nav::Allow)
+            && renderer != "catengine";
 
         if self.active_cat_engine {
             if is_web_url(url) {
@@ -1067,7 +1082,13 @@ impl App {
         let stalled: Vec<u32> = self
             .tabs
             .iter()
-            .filter(|t| t.restore_url.is_none() && t.loading && t.started.is_some_and(|s| s.elapsed() > LOAD_TIMEOUT))
+            .filter(|t| {
+                // Страница, чей JS ещё отвечает (идёт heartbeat), просто грузится долго: не трогаем.
+                t.restore_url.is_none()
+                    && t.loading
+                    && t.started.is_some_and(|s| s.elapsed() > LOAD_TIMEOUT)
+                    && t.last_pong.elapsed() > PONG_TIMEOUT
+            })
             .map(|t| t.id)
             .collect();
         for id in stalled {
@@ -1432,7 +1453,25 @@ impl App {
     fn key(&mut self, cmd: &str) {
         match cmd {
             "newtab" | "closetab" | "focusaddr" | "reload" | "back" | "forward"
-            | "nexttab" | "prevtab" => self.ui_command(cmd),
+            | "nexttab" | "prevtab" | "reopen" | "bookmark" | "home" => self.ui_command(cmd),
+            // Ctrl+1…9: «tab:1» … «tab:9»; страницы присылают только такие строки.
+            c if c.len() == 5
+                && c.starts_with("tab:")
+                && matches!(c.as_bytes()[4], b'1'..=b'9') =>
+            {
+                self.ui_command(c)
+            }
+            "devtools" => {
+                if self.active_remote
+                    && let Some(t) = self.tabs.iter().find(|t| t.id == self.active)
+                {
+                    if t.view.is_devtools_open() {
+                        t.view.close_devtools();
+                    } else {
+                        t.view.open_devtools();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1995,7 +2034,26 @@ window.meowDesktop={{
 
 #[cfg(test)]
 mod tests {
-    use super::serve;
+    use super::{Profile, prelude, serve};
+
+    #[test]
+    fn serves_both_cat_images() {
+        for name in ["meow.png", "meow2.png"] {
+            let response = serve(name);
+            assert_eq!(response.status().as_u16(), 200, "{name}");
+            assert_eq!(response.headers().get("Content-Type").unwrap(), "image/png");
+            assert!(response.body().starts_with(b"\x89PNG"), "{name}");
+        }
+    }
+
+    #[test]
+    fn prelude_is_limited_to_internal_pages() {
+        // На сайтах нельзя трогать <html data-theme/data-lang> и добавлять глобалы `M`/`meowSettings`.
+        let script = prelude(&Profile::default());
+        assert!(script.starts_with("if(location.protocol==='meow:'||location.hostname==='meow.localhost'){"));
+        assert!(script.trim_end().ends_with('}'));
+        assert!(script.contains("window.meowSettings="));
+    }
 
     #[test]
     fn serves_catengine_surface_script() {

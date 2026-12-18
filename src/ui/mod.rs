@@ -26,6 +26,7 @@ enum Navigation {
 #[derive(Default)]
 struct Tab {
     id: u64,
+    epoch: u64,
     js: Option<javascript::Session>,
     logs: Vec<String>,
     js_error: Option<String>,

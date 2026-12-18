@@ -123,6 +123,7 @@ pub fn run() -> io::Result<()> {
                         app.active=app.tabs.len();let mut tab=Tab::default();tab.id=id;app.tabs.push(tab);app.navigate(url,Navigation::Visit,&ctx);
                     }
                     active=Some(id);
+                    app.tabs[app.active].epoch=epoch;
                     app.tabs[app.active].start_remote_js_if_needed(&ctx);
                     dirty=true;follow_up=2;
                     emit(json!({"type":"loading","id":id,"epoch":epoch}))?;
@@ -156,12 +157,14 @@ pub fn run() -> io::Result<()> {
         for t in &mut app.tabs {if t.poll_js() && active==Some(t.id){dirty=true;follow_up=2;}}
         while let Ok(Message(job,msg))=app.pool.rx.try_recv() {
             if let Some(t)=app.tabs.iter_mut().find(|t|t.job==job) {
+                let id=t.id;
+                let tab_epoch=t.epoch;
                 let before=t.address.clone();
-                let is_active=active==Some(t.id);
+                let is_active=active==Some(id);
                 t.receive(job,msg,&ctx,is_active);
-                if active==Some(t.id) {
+                if is_active {
                     dirty=true;follow_up=2;
-                    if before!=t.address {emit(json!({"type":"address","id":t.id,"epoch":epoch,"url":t.address,"replace":true}))?;}
+                    if before!=t.address {emit(json!({"type":"address","id":id,"epoch":tab_epoch,"url":t.address,"replace":true}))?;}
                 }
             }
         }

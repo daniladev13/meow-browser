@@ -22,12 +22,18 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug, Clone, Default)]
 pub struct Source {
     pub html: String,
+    pub base_url: String,
     pub styles: std::collections::HashMap<String, String>,
+    pub scripts: std::collections::HashMap<String, String>,
     pub csp: Vec<String>,
 }
 #[derive(serde::Deserialize, serde::Serialize)]
 struct WorkerSource {
     html: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    scripts: std::collections::HashMap<String, String>,
     csp: Vec<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -145,6 +151,70 @@ fn policies_for(dom: &Element, headers: &[String]) -> Vec<String> {
     });
     policies
 }
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn csp_allows_external(policy: &str, element: &Element, document: &url::Url, resource: &url::Url) -> bool {
+    if policy.split(';').any(|directive| {
+        let mut words = directive.split_whitespace();
+        words.next().is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+            && !words.any(|token| token.eq_ignore_ascii_case("allow-scripts"))
+    }) {
+        return false;
+    }
+    let Some(sources) = script_sources(policy) else { return true; };
+    if sources.iter().any(|source| source.eq_ignore_ascii_case("'none'")) {
+        return false;
+    }
+    if let Some(nonce) = element.attr("nonce") {
+        let expected = format!("'nonce-{nonce}'");
+        if sources.iter().any(|source| *source == expected) { return true; }
+    }
+    // strict-dynamic ignores host allowlists unless a nonce/hash-bearing root script is present.
+    if sources.iter().any(|source| source.eq_ignore_ascii_case("'strict-dynamic'")) {
+        return false;
+    }
+    sources.iter().any(|source| {
+        let token = source.trim();
+        if token.eq_ignore_ascii_case("'self'") { return same_origin(document, resource); }
+        if token == "*" { return true; }
+        if token.eq_ignore_ascii_case("https:") { return resource.scheme() == "https"; }
+        if token.eq_ignore_ascii_case("http:") { return resource.scheme() == "http"; }
+        if token.starts_with('\'') { return false; }
+        let (scheme, rest) = if let Some((scheme, rest)) = token.split_once("://") {
+            (Some(scheme.to_ascii_lowercase()), rest)
+        } else { (None, token) };
+        if scheme.as_deref().is_some_and(|scheme| scheme != resource.scheme()) { return false; }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority.trim_end_matches(':');
+        let (host_pattern, port_pattern) = authority.rsplit_once(':').map_or((authority, None), |(h,p)| (h, Some(p)));
+        let host = resource.host_str().unwrap_or("").to_ascii_lowercase();
+        let pattern = host_pattern.to_ascii_lowercase();
+        let host_ok = if let Some(domain) = pattern.strip_prefix("*.") {
+            host != domain && host.ends_with(&format!(".{domain}"))
+        } else { host == pattern };
+        if !host_ok { return false; }
+        if let Some(port) = port_pattern {
+            if port != "*" && resource.port().map(|v| v.to_string()).as_deref() != Some(port) { return false; }
+        }
+        path.is_empty() || resource.path().starts_with(&format!("/{path}"))
+    })
+}
+
+/// Whether every enforcing CSP policy permits loading this classic script.
+/// SRI is deliberately not bypassed: scripts with integrity metadata are skipped
+/// until CatEngine has a digest verifier.
+pub fn external_script_allowed(html: &str, headers: &[String], base: &str, target: &str, element: &Element) -> bool {
+    if element.attr("integrity").is_some() { return false; }
+    let (Ok(document), Ok(resource)) = (url::Url::parse(base), url::Url::parse(target)) else { return false; };
+    if document.scheme() == "https" && resource.scheme() != "https" { return false; }
+    let dom = crate::html::parse(html);
+    policies_for(&dom, headers).iter().all(|policy| csp_allows_external(policy, element, &document, &resource))
+}
+
 pub fn inline_script_policy(html: &str, headers: &[String]) -> (bool, bool) {
     let dom = crate::html::parse(html);
     let policies = policies_for(&dom, headers);
@@ -330,7 +400,7 @@ pub fn worker() -> Result<(), String> {
     })?;
     let mut previous = String::new();
     let mut tick = false;
-    let result = run(&source.html, &source.csp, |json, delay| {
+    let result = run(&source.html, &source.base_url, &source.csp, &source.scripts, |json, delay| {
         if tick && previous == json {
             send(&mut output, route, UNCHANGED, &delay.to_le_bytes()).map_err(|e| e.to_string())?;
         } else {
@@ -365,7 +435,9 @@ pub fn worker() -> Result<(), String> {
 }
 fn run(
     src: &str,
+    base_url: &str,
     headers: &[String],
+    external_scripts: &std::collections::HashMap<String, String>,
     mut exchange: impl FnMut(&str, u32) -> Result<Option<i64>, String>,
 ) -> Result<(), String> {
     let dom = crate::html::parse(src);
@@ -375,11 +447,20 @@ fn run(
     dom.visit_active(&mut |e| {
         count += 1;
         if classic_inline_script(e)
-            && policies
-                .iter()
-                .all(|policy| csp_allows_inline(policy, e))
+            && policies.iter().all(|policy| csp_allows_inline(policy, e))
         {
-            scripts.push(e.text())
+            scripts.push(e.text());
+        } else if e.tag == "script" {
+            let kind = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+            if matches!(kind.as_str(), "" | "text/javascript" | "application/javascript")
+                && let Some(raw) = e.attr("src")
+                && let Some(target) = crate::net::resolve_resource(base_url, raw)
+                && let Some(code) = external_scripts.get(&target)
+                && let (Ok(document), Ok(resource)) = (url::Url::parse(base_url), url::Url::parse(&target))
+                && policies.iter().all(|policy| csp_allows_external(policy, e, &document, &resource))
+            {
+                scripts.push(code.clone());
+            }
         }
     });
     if scripts.len() > 32 || count > 5000 {
@@ -416,7 +497,7 @@ fn run(
                 .unwrap_or_else(|| e.to_string())
         };
         let init: Function = ctx.eval(include_str!("dom.js")).map_err(&error)?;
-        let dispatch: Function = init.call((json,)).map_err(&error)?;
+        let dispatch: Function = init.call((json, base_url)).map_err(&error)?;
         for script in scripts {
             ctx.eval::<(), _>(script).map_err(&error)?
         }
@@ -693,6 +774,18 @@ mod tests {
             (true, false)
         );
     }
+    #[test]
+    fn external_script_csp_respects_self_hosts_and_sandbox() {
+        let dom = crate::html::parse("<script src='/app.js'></script>");
+        let mut found = None;
+        dom.visit_active(&mut |e| if e.tag == "script" { found = Some(e.clone()); });
+        let element = found.unwrap();
+        assert!(external_script_allowed("<script src='/app.js'></script>", &[], "https://example.org/", "https://example.org/app.js", &element));
+        assert!(!external_script_allowed("<script src='/app.js'></script>", &["script-src 'none'".into()], "https://example.org/", "https://example.org/app.js", &element));
+        assert!(!external_script_allowed("<script src='/app.js'></script>", &["sandbox allow-forms".into()], "https://example.org/", "https://example.org/app.js", &element));
+        assert!(external_script_allowed("<script src='https://cdn.example.net/app.js'></script>", &["script-src https://cdn.example.net".into()], "https://example.org/", "https://cdn.example.net/app.js", &crate::html::parse("<script src='https://cdn.example.net/app.js'></script>").children.first().and_then(|node|match node{crate::html::Node::Element(e)=>Some(e),_=>None}).unwrap()));
+    }
+
     #[test]
     fn enforcing_meta_csp_keeps_scripts_disabled() {
         let mut s = session(
