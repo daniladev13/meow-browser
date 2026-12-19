@@ -232,6 +232,17 @@ select { width: auto; max-width: 100%; flex: none; padding: 9px 10px; border-rad
 dialog { max-width: calc(100% - 24px); max-height: calc(100% - 24px); overflow: auto; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-lg); width: 420px; padding: 24px; box-shadow: var(--shadow); }
 dialog::backdrop { background: #14203638; }
 dialog h2 { margin: 0 0 16px; font-size: 20px; font-weight: 650; }
+#update-dialog { width: min(500px, calc(100% - 24px)); padding: 0; }
+.update-card { padding: 28px; }
+.update-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 16px; border-radius: 15px; background: var(--blue); color: var(--link); }
+.update-mark svg { width: 22px; height: 22px; }
+#update-version { display: block; color: var(--muted); font-size: 12px; }
+#update-dialog h2 { margin: 5px 0 8px; }
+#update-status { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+#update-notes { max-height: 180px; margin: 16px 0 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--subtle); color: var(--fg); font: inherit; font-size: 12px; line-height: 1.5; }
+#update-progress { display: block; width: 100%; height: 8px; margin: 18px 0 4px; accent-color: var(--accent); }
+#update-progress-label { display: block; color: var(--muted); font-variant-numeric: tabular-nums; }
+#update-dialog footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 #edit { display: block; }
 #edit label { display: block; }
 #edit input { display: block; height: 44px; margin: 7px 0 14px; }
@@ -241,6 +252,7 @@ dialog h2 { margin: 0 0 16px; font-size: 20px; font-weight: 650; }
 #error { color: var(--error); }
 
 .engine-surface { display: block; width: 100%; height: 100%; background: #fff; touch-action: none; user-select: none; }
+.engine-keyboard { position: absolute; width: 1px; height: 1px; left: 0; top: 0; padding: 0; border: 0; opacity: 0; pointer-events: none; resize: none; }
 .engine-loading { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; background: var(--bg); }
 .internal-link, .internal-link svg { color: var(--green-ink); }
 .about-page { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 32px 16px; }
@@ -292,3 +304,7 @@ dialog h2 { margin: 0 0 16px; font-size: 20px; font-weight: 650; }
 .still *, .still *::before { transition: none !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before { transition: none !important; animation: none !important; } }
 @media (forced-colors: active) { .tab.active, .row[aria-selected="true"], .rail .chosen, .switch, #go, .primary, .save, .danger { border: 1px solid ButtonText; } .switch[aria-checked="true"]::before { background: Highlight; } }
+
+.engine-media-dialog { width: min(860px, 90vw); padding: 12px; }
+.engine-media-dialog video, .engine-media-dialog audio { display: block; width: 100%; max-height: 75vh; background: #151515; }
+.engine-media-dialog footer { display: flex; justify-content: flex-end; padding-top: 12px; }

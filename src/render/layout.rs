@@ -330,7 +330,7 @@ fn svg_markup(root:&Element,color:egui::Color32)->Option<String>{
         }
         if depth==0{out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");}
         out.push('>');
-        for node in &el.children{match node{Node::Element(child)=>write(child,out,depth+1)?,Node::Text(text)=>escape(text,out)}}
+        for node in &el.children{match node{Node::Element(child)=>write(child,out,depth+1)?,Node::Text(text)=>escape(text,out),Node::Comment(_)=>{}}}
         out.push_str("</");out.push_str(tag);out.push('>');Some(())
     }
     let mut out=String::new();write(root,&mut out,0)?;
@@ -403,24 +403,27 @@ impl Builder {
             return;
         }
         let mut text = String::new();
-        if st.pre {
-            text.push_str(t)
-        } else {
-            let mut space = self
-                .line
-                .runs
-                .last()
-                .is_none_or(|r| r.text.ends_with([' ', '\n']));
-            for c in t.chars() {
-                if c.is_ascii_whitespace() {
-                    if !space {
-                        text.push(' ')
-                    }
-                    space = true
-                } else {
+        let white_space = st.white_space;
+        let mut space = self
+            .line
+            .runs
+            .last()
+            .is_none_or(|r| r.text.ends_with([' ', '\n']));
+        for c in t.chars() {
+            if c == '\n' && white_space.preserves_newlines() {
+                text.push(c);
+                space = true;
+            } else if c.is_ascii_whitespace() {
+                if white_space.preserves_spaces() {
                     text.push(c);
-                    space = false
+                    space = true;
+                } else if !space {
+                    text.push(' ');
+                    space = true;
                 }
+            } else {
+                text.push(c);
+                space = false;
             }
         }
         if text.is_empty() {
@@ -448,8 +451,6 @@ impl Builder {
                     | "template"
                     | "iframe"
                     | "object"
-                    | "audio"
-                    | "video"
                     | "embed" | "noembed" | "noframes"
             )
             || adblock::is_ad_element(el.attr("id"), el.attr("class"))
@@ -511,7 +512,7 @@ impl Builder {
             "small" => st.size = Some(12.),
             "code" | "kbd" | "samp" => st.mono = true,
             "pre" => {
-                st.pre = true;
+                st.white_space = crate::css::WhiteSpace::Pre;
                 st.mono = true;
                 st.size = Some(14.);
                 st.padding = 10.;
@@ -570,7 +571,7 @@ impl Builder {
             self.blocks.push(Block{kind:Kind::Svg(svg),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
             return;
         }
-        let positioned = st.position != crate::css::Position::Static;
+        let positioned = matches!(st.position,crate::css::Position::Absolute|crate::css::Position::Fixed);
         let flex_or_grid=parent.display!=crate::css::DisplayMode::Flow;
         let flow = parent.columns > 0 || flex_or_grid || positioned || st.block.unwrap_or(block);
         if flow || el.attr("id").is_some() {
@@ -609,8 +610,24 @@ impl Builder {
             }
             "br" => {
                 let mut s = st;
-                s.pre = true;
+                s.white_space = crate::css::WhiteSpace::PreLine;
                 self.push("\n", &s);
+                return;
+            }
+            "video"|"audio"=>{
+                self.flush();
+                let video=tag=="video";
+                let source=el.attr("src").and_then(|raw|net::resolve_resource(&self.base,raw)).or_else(||el.children.iter().find_map(|node|{
+                    if let Node::Element(child)=node
+                        && child.tag=="source"
+                        && let Some(raw)=child.attr("src")
+                    {net::resolve_resource(&self.base,raw)}else{None}
+                }));
+                let poster=if video{el.attr("poster").and_then(|raw|net::resolve_image(&self.base,raw))}else{None};
+                if let Some(url)=&poster&&self.page.images.len()<48&&!self.page.images.contains(url){self.page.images.push(url.clone());}
+                if st.box_model.width.is_none(){st.box_model.width=el.attr("width").and_then(|v|v.parse::<f32>().ok()).map(|px|crate::css::Length{px,fraction:0.});}
+                if st.box_model.height.is_none(){st.box_model.height=el.attr("height").and_then(|v|v.parse::<f32>().ok()).map(|px|crate::css::Length{px,fraction:0.});}
+                self.blocks.push(Block{kind:Kind::Media{source,poster,video},style:st,anchor:self.line.anchor.take(),..Default::default()});
                 return;
             }
             "img" => {
@@ -654,9 +671,21 @@ impl Builder {
                 } else {
                     "• ".to_string()
                 };
-                self.push(&prefix, &st)
+                if !st.list_marker_hidden{self.push(&prefix,&st)}
             }
             "form" => {
+                if st.align==0 {
+                    let mut centered=false;
+                    el.visit_active(&mut |element|{
+                        if element.tag=="center"
+                            || matches!(element.tag.as_str(),"td"|"th")
+                                && element.attr("align").is_some_and(|value|value.eq_ignore_ascii_case("center"))
+                        {
+                            centered=true;
+                        }
+                    });
+                    if centered {st.align=1;}
+                }
                 if let Some(kind) = form(el, &self.base, &self.page.url,&mut self.sheet,&st,path) {
                     self.blocks.push(Block {
                         kind,
@@ -691,6 +720,7 @@ impl Builder {
             match c {
                 Node::Text(t) => self.push(t, &st),
                 Node::Element(e) => self.walk(e, &st, path),
+                Node::Comment(_) => {},
             }
         }
         path.pop();
@@ -702,6 +732,17 @@ impl Builder {
         }
         if group && (self.blocks.len() > start || st.box_model.height.is_some() || st.box_model.min_height.is_some() || st.bg.is_some() || !st.backgrounds.is_empty() || positioned) {
             let children = self.blocks.split_off(start);
+            // Replaced inline elements participate in the same line as text.
+            // Keep this bounded approximation for runs consisting of text and images.
+            if st.display==crate::css::DisplayMode::Flow && st.columns==0
+                && children.iter().any(|child|matches!(child.kind,Kind::Image{..}))
+                && children.iter().all(|child|matches!(child.kind,Kind::Text|Kind::Image{..})&&child.style.block!=Some(true))
+            {
+                st.display=crate::css::DisplayMode::Flex;
+                st.align_items=1;
+                st.flex_wrap=st.white_space.wraps();
+                st.gap=4.;
+            }
             self.blocks.push(Block {
                 kind: Kind::Group(children),
                 style: st,
@@ -772,13 +813,36 @@ fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,p
         };
         let width=style.box_model.width.filter(|v|v.fraction==0.).map(|value|value.px).or_else(||el.attr("size").and_then(|v|v.parse::<f32>().ok()).map(|v|(v*8.+16.).clamp(80.,720.)))
             .unwrap_or(if key=="q"{420.}else{200.});
-        fields.push(Field{key,hint,value,hidden,required,control,checked:el.attr("checked").is_some(),width});
+        fields.push(Field{key,hint,value,hidden,required,control,checked:el.attr("checked").is_some(),edited:false,width,style});
     }
     let mut ancestry=path.to_vec();ancestry.push(el);
-    for node in &el.children{if let Node::Element(child)=node{collect(child,&mut fields,&mut buttons,&mut can_submit,sheet,form_style,&mut ancestry)}}
+    let mut rows=Vec::new();
+    let mut start=(0,0);
+    for node in &el.children{
+        let Node::Element(child)=node else{continue};
+        let mut style=form_style.child();
+        sheet.apply(child,&ancestry,&mut style);
+        let wrapper=!matches!(child.tag.as_str(),"input"|"button"|"textarea"|"select");
+        let block=wrapper&&style.block.unwrap_or(matches!(child.tag.as_str(),"div"|"p"|"fieldset"|"section"));
+        if block&&(start.0!=fields.len()||start.1!=buttons.len()){
+            rows.push(FormRow{style:Style::default(),fields:start.0..fields.len(),buttons:start.1..buttons.len()});
+            start=(fields.len(),buttons.len());
+        }
+        collect(child,&mut fields,&mut buttons,&mut can_submit,sheet,form_style,&mut ancestry);
+        if block&&(start.0!=fields.len()||start.1!=buttons.len()){
+            rows.push(FormRow{style,fields:start.0..fields.len(),buttons:start.1..buttons.len()});
+            start=(fields.len(),buttons.len());
+        }
+    }
     if fields.iter().all(|f|f.hidden)&&buttons.is_empty(){return None}
-    if buttons.is_empty()&&fields.iter().any(|f|!f.hidden){buttons.push(SubmitButton{key:String::new(),value:String::new(),label:"Search".into()});}
-    Some(Kind::Form{action,fields,buttons,can_submit})
+    if buttons.is_empty()&&fields.iter().any(|f|!f.hidden){
+        buttons.push(SubmitButton{key:String::new(),value:String::new(),label:"Search".into()});
+        if start.0==fields.len()&&let Some(row)=rows.last_mut(){row.buttons.end=buttons.len();start.1=buttons.len();}
+    }
+    if start.0!=fields.len()||start.1!=buttons.len(){
+        rows.push(FormRow{style:Style::default(),fields:start.0..fields.len(),buttons:start.1..buttons.len()});
+    }
+    Some(Kind::Form{action,fields,buttons,rows,can_submit})
 }
 /// Retain DOM and bounded, already-loaded CSS to recascade without network on resize.
 #[derive(Debug)]
@@ -909,6 +973,34 @@ fn build_input(url:&str,input:std::sync::Arc<StyleInput>,viewport:crate::css::Vi
     let mut b=Builder{base:input.base.clone(),sheet,page,blocks:vec![],line:Block::default(),list:vec![],run_count:0,svg_pixels:0};
     b.walk(&input.doc,&Style{fg:Some(egui::Color32::BLACK),..Default::default()},&mut vec![]);b.flush();
     b.page.blocks=b.blocks;
+    // Script-driven applications sometimes return only a loading skeleton.
+    // Their standard Open Graph metadata supplies a readable document preview
+    // until executable page code creates actual content.
+    if b.page.text.trim().chars().take(80).count()<80{
+        let mut metadata=std::collections::HashMap::new();
+        input.doc.visit_active(&mut |element|{
+            if element.tag=="meta"&&let Some(name)=element.attr("property")&&name.starts_with("og:")
+                &&let Some(content)=element.attr("content")&&content.len()<=4096
+            {metadata.entry(name.to_owned()).or_insert_with(||content.to_owned());}
+        });
+        if let Some(title)=metadata.get("og:title").filter(|title|!title.trim().is_empty()){
+            let description=metadata.get("og:description").filter(|text|!text.trim().is_empty());
+            let poster=metadata.get("og:image").and_then(|raw|net::resolve_image(&input.base,raw));
+            if description.is_some()||poster.is_some(){
+                let mut preview=vec![Block{runs:vec![Run{text:title.clone(),style:Style{size:Some(24.),bold:true,..Default::default()}}],..Default::default()}];
+                if let Some(url)=&poster&&b.page.images.len()<48&&!b.page.images.contains(url){b.page.images.push(url.clone());}
+                if metadata.get("og:type").is_some_and(|kind|kind.starts_with("video")){
+                    let source=metadata.get("og:video:type").filter(|kind|kind.starts_with("video/")).and_then(|_|metadata.get("og:video:secure_url").or_else(||metadata.get("og:video:url")).or_else(||metadata.get("og:video"))).and_then(|url|net::resolve_resource(&input.base,url));
+                    preview.push(Block{kind:Kind::Media{source,poster,video:true},style:Style{width:Some(480.),..Default::default()},..Default::default()});
+                }else if let Some(url)=poster{
+                    preview.push(Block{kind:Kind::Image{src:url,alt:title.clone()},style:Style{width:Some(480.),..Default::default()},..Default::default()});
+                }
+                if let Some(text)=description{preview.push(Block{runs:vec![Run{text:text.clone(),style:Style{size:Some(16.),..Default::default()}}],..Default::default()});b.page.text.push_str(text);}
+                b.page.text.insert_str(0,title);
+                b.page.blocks.splice(0..0,preview);
+            }
+        }
+    }
     // A bounded union lets initially hidden responsive images become visible
     // without any new network request on the UI thread.
     fn images<'a>(
@@ -930,19 +1022,42 @@ fn build_input(url:&str,input:std::sync::Arc<StyleInput>,viewport:crate::css::Vi
     images(&input.doc,&mut Vec::new(),&input.base,viewport,&mut b.page.images);
     b.page.style_input=Some(input);b.page
 }
+/// Preserve edits across DOM recascades and asynchronous worker snapshots.
+pub fn preserve_form_values(previous:&mut Page,next:&mut Page,only_edited:bool){
+    fn visit(blocks:&mut [Block],f:&mut impl FnMut(&mut Kind)){
+        for block in blocks{
+            if let Kind::Group(children)=&mut block.kind{visit(children,f)}else{f(&mut block.kind)}
+        }
+    }
+    let mut values=std::collections::HashMap::new();
+    visit(&mut previous.blocks,&mut |kind|{
+        if let Kind::Form{action,fields,..}=kind{
+            for field in fields{
+                if !field.hidden&&(!only_edited||field.edited)&&values.len()<256{
+                    let option=if matches!(field.control,FieldControl::Checkbox|FieldControl::Radio){field.value.clone()}else{String::new()};
+                    values.insert((action.clone(),field.key.clone(),option),(field.value.clone(),field.checked,field.edited));
+                }
+            }
+        }
+    });
+    visit(&mut next.blocks,&mut |kind|{
+        if let Kind::Form{action,fields,..}=kind{
+            for field in fields{
+                let option=if matches!(field.control,FieldControl::Checkbox|FieldControl::Radio){field.value.clone()}else{String::new()};
+                if !field.hidden&&let Some((value,checked,edited))=values.get(&(action.clone(),field.key.clone(),option)){
+                    field.value=value.clone();field.checked=*checked;field.edited=*edited;
+                }
+            }
+        }
+    });
+}
 /// Recascade retained styles and DOM; preserve the trusted worker's state/source.
 pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
     if page.viewport==viewport{return}
     if let Some(input)=page.style_input.clone(){
         let mut new=build_input(&page.url,input,viewport);
-        new.source=page.source.take();new.scripts_blocked=page.scripts_blocked;
-        // Preserve typed form values when their matching fields survive reflow.
-        fn visit(blocks:&mut [Block],f:&mut impl FnMut(&mut Kind)){
-            for b in blocks{if let Kind::Group(kids)=&mut b.kind{visit(kids,f)}else{f(&mut b.kind)}}
-        }
-        let mut values=std::collections::HashMap::new();
-        visit(&mut page.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&values.len()<256{let option=if matches!(f.control,FieldControl::Checkbox|FieldControl::Radio){f.value.clone()}else{String::new()};values.insert((action.clone(),f.key.clone(),option),(f.value.clone(),f.checked));}}}});
-        visit(&mut new.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{let option=if matches!(f.control,FieldControl::Checkbox|FieldControl::Radio){f.value.clone()}else{String::new()};if !f.hidden&&let Some((v,checked))=values.get(&(action.clone(),f.key.clone(),option)){f.value=v.clone();f.checked=*checked;}}}});
+        new.source=page.source.take();new.scripts_blocked=page.scripts_blocked;new.media_csp=std::mem::take(&mut page.media_csp);
+        preserve_form_values(page,&mut new,false);
         *page=new;
     } else{page.viewport=viewport;}
 }
@@ -950,6 +1065,18 @@ pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
 mod tests {
     use super::*;
 
+    #[test]
+    fn video_poster_and_source_are_retained(){
+        let page=build_page("https://example.org/watch",r#"<video poster="/preview.png" width="480" height="270"><source src="/movie.mp4" type="video/mp4"></video>"#);
+        assert!(matches!(&page.blocks[0].kind,Kind::Media{source:Some(url),poster:Some(poster),video:true} if url=="https://example.org/movie.mp4"&&poster=="https://example.org/preview.png"));
+        assert!(page.images.iter().any(|url|url.ends_with("preview.png")));
+    }
+    #[test]
+    fn skeleton_metadata_has_readable_preview(){
+        let page=build_page("https://example.org/watch",r#"<meta property="og:title" content="Video title"><meta property="og:image" content="/preview.png"><meta property="og:description" content="Description"><meta property="og:type" content="video.other"><meta property="og:video:type" content="text/html"><meta property="og:video:url" content="/embed"><div></div>"#);
+        assert!(page.text.contains("Video title"));
+        assert!(matches!(&page.blocks[1].kind,Kind::Media{source:None,poster:Some(_),video:true}));
+    }
     #[test]
     fn svg_path_supports_relative_commands_and_quadratic_curves(){
         let doc=html::parse(r##"<svg viewBox="0 0 20 20"><path fill="#123456" d="M6 4H3v12q4 0 7 1.5-1-3.5-4-4.5V2q3.5 1 4 3v12.5q3-1.5 7-1.5V4q-4.5-1-7-1"/></svg>"##);
@@ -970,6 +1097,67 @@ mod tests {
         assert_eq!(page.images,["https://example.org/wide.webp"]);
         let image=page.blocks.iter().find_map(|block|match &block.kind{Kind::Image{src,..}=>Some(src.as_str()),_=>None}).unwrap();
         assert_eq!(image,"https://example.org/wide.webp");
+    }
+
+    #[test]
+    fn white_space_modes_collapse_and_preserve_text_correctly(){
+        let cases=[
+            (crate::css::WhiteSpace::Normal,"first second third"),
+            (crate::css::WhiteSpace::Nowrap,"first second third"),
+            (crate::css::WhiteSpace::Pre,"first  second\n  third"),
+            (crate::css::WhiteSpace::PreWrap,"first  second\n  third"),
+            (crate::css::WhiteSpace::PreLine,"first second\nthird"),
+            (crate::css::WhiteSpace::BreakSpaces,"first  second\n  third"),
+        ];
+        for (white_space,expected) in cases{
+            let mut builder=Builder{
+                base:"https://example.org/".into(),
+                sheet:Sheet::default(),
+                page:Page::default(),
+                blocks:Vec::new(),
+                line:Block::default(),
+                list:Vec::new(),
+                run_count:0,
+                svg_pixels:0,
+            };
+            builder.push("first  second\n  third",&Style{white_space,..Default::default()});
+            assert_eq!(builder.line.runs[0].text,expected,"{white_space:?}");
+        }
+    }
+
+    #[test]
+    fn white_space_property_is_inherited_and_reset_by_normal(){
+        let page=build_page("https://example.org/",r#"
+          <style>.nowrap{white-space:nowrap}.normal{white-space:normal}</style>
+          <div class="nowrap">a  <span id="inherited">b</span><span class="normal" id="reset">c</span></div>
+        "#);
+        fn run_for<'a>(blocks:&'a [Block],text:&str)->Option<&'a Run>{
+            for block in blocks{
+                if let Some(run)=block.runs.iter().find(|run|run.text==text){return Some(run)}
+                if let Kind::Group(children)=&block.kind{
+                    if let Some(run)=run_for(children,text){return Some(run)}
+                }
+            }
+            None
+        }
+        let inherited=run_for(&page.blocks,"b").expect("inherited span text");
+        let reset=run_for(&page.blocks,"c").expect("reset span text");
+        assert_eq!(inherited.style.white_space,crate::css::WhiteSpace::Nowrap);
+        assert_eq!(reset.style.white_space,crate::css::WhiteSpace::Normal);
+    }
+
+    #[test]
+    fn prefers_color_scheme_recascades_when_viewport_theme_changes(){
+        let mut page=build_page("https://example.org/",r#"
+            <style>
+                @media (prefers-color-scheme: light) { body { background:#f8f8f8; color:#111; } }
+                @media (prefers-color-scheme: dark) { body { background:#111; color:#eee; } }
+            </style>
+            <p>theme test</p>
+        "#);
+        assert_eq!(page.canvas_bg,crate::css::color("#f8f8f8"));
+        reflow(&mut page,crate::css::Viewport::new(1024.,720.).with_color_scheme(crate::css::ColorScheme::Dark));
+        assert_eq!(page.canvas_bg,crate::css::color("#111"));
     }
 
     #[test]
@@ -1029,6 +1217,17 @@ mod regression {
         assert_eq!(p.images, ["https://example.org/a/a.png"])
     }
     #[test]
+    fn centered_table_cell_centers_google_style_form() {
+        let page=build_page(
+            "https://www.google.com/",
+            r#"<form action="/search"><table><tr><td width="25%">&nbsp;</td><td align="center">
+                <input name="q" size="57"><input type="submit" value="Search">
+            </td></tr></table></form>"#,
+        );
+        let form=page.blocks.iter().find(|block|matches!(block.kind,Kind::Form{..})).unwrap();
+        assert_eq!(form.style.align,1);
+    }
+    #[test]
     fn body_respects_author_width_and_auto_margins() {
         let mut page = build_page(
             "https://example.org/",
@@ -1072,6 +1271,18 @@ mod regression {
         ));
     }
 
+    #[test]
+    fn form_rows_preserve_block_wrapper_geometry(){
+        let page=build_page("https://example.org/",r#"<form><div style="width:590px;height:44px;border:1px solid black"><input name="q" style="width:100%"><input type="submit" value="Search"></div><span><select name="region"><option>All</option></select></span></form>"#);
+        let Kind::Form{rows,fields,buttons,..}=&page.blocks[0].kind else{panic!("form")};
+        assert_eq!(rows.len(),2);
+        assert_eq!(rows[0].fields,0..1);
+        assert_eq!(rows[0].buttons,0..1);
+        assert_eq!(rows[0].style.box_model.width.unwrap().px,590.);
+        assert_eq!(rows[1].fields,1..2);
+        assert_eq!(fields.len(),2);
+        assert_eq!(buttons.len(),1);
+    }
     #[test]
     fn public_html_search_controls_and_hidden_fields() {
         let source=r#"<style>#state_hidden{display:none}</style>

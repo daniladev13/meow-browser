@@ -9,6 +9,7 @@
 mod adblock;
 mod importer;
 mod state;
+mod updater;
 mod util;
 
 use std::{
@@ -16,6 +17,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tao::{
@@ -70,6 +75,9 @@ enum Ev {
     Quit,
     DlStart(String, PathBuf),
     DlDone(String, Option<PathBuf>, bool),
+    UpdateChecked(Result<updater::Check, String>, bool),
+    UpdateProgress(u64, u64),
+    UpdateDownloaded(Result<PathBuf, String>, bool),
 }
 
 struct CatEngineHost {
@@ -352,7 +360,7 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
         .header("Cache-Control", "no-store")
         .header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' meow: http://meow.localhost https: data:; object-src 'none'; base-uri 'none'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' meow: http://meow.localhost https: data:; media-src https: http:; object-src 'none'; base-uri 'none'",
         )
         .body(body)
         .expect("response")
@@ -563,6 +571,9 @@ struct App {
     /// Раскрыто меню — панель временно становится выше, чтобы popup не обрезался.
     menu_open: bool,
     overlays: Vec<(f64, f64, f64, f64)>,
+    update_release: Option<updater::Release>,
+    update_checking: bool,
+    update_cancel: Option<Arc<AtomicBool>>,
     debug: bool,
 }
 
@@ -809,7 +820,7 @@ impl App {
         true
     }
 
-    fn sync_ui(&mut self, ui_id: u64, url: &str, live: &[u64], renderer: &str, epoch: u64, history: &str) {
+    fn sync_ui(&mut self, ui_id: u64, url: &str, live: &[u64], renderer: &str, epoch: u64, history: &str, color_scheme: &str) {
         if live.is_empty() || live.len() > 512 || !live.contains(&ui_id) {
             return;
         }
@@ -879,6 +890,7 @@ impl App {
                     "live": live,
                     "epoch": epoch,
                     "history": history,
+                    "color_scheme": color_scheme,
                 }),
                 true,
             );
@@ -1506,6 +1518,97 @@ impl App {
         ));
     }
 
+    fn update_message(&self, message: serde_json::Value) {
+        if let Ok(value) = serde_json::to_string(&message) {
+            let _ = self.toolbar.evaluate_script(&format!(
+                "window.meowUpdateEvent&&window.meowUpdateEvent({value})"
+            ));
+        }
+    }
+
+    fn check_updates(&mut self, silent: bool) {
+        if !cfg!(windows) {
+            self.update_message(serde_json::json!({
+                "type": "error",
+                "silent": silent,
+                "message": "In-app updates are currently supported on Windows only."
+            }));
+            return;
+        }
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_message(serde_json::json!({ "type": "checking", "silent": silent }));
+        let proxy = self.proxy.clone();
+        let result = std::thread::Builder::new()
+            .name("meow-update-check".into())
+            .spawn(move || {
+                let result = updater::check_latest();
+                let _ = proxy.send_event(Ev::UpdateChecked(result, silent));
+            });
+        if let Err(error) = result {
+            self.update_checking = false;
+            self.update_message(serde_json::json!({
+                "type": "error",
+                "silent": silent,
+                "message": format!("Could not start update check: {error}")
+            }));
+        }
+    }
+
+    fn download_update(&mut self) {
+        if !cfg!(windows) {
+            self.update_message(serde_json::json!({
+                "type": "error",
+                "message": "In-app updates are currently supported on Windows only."
+            }));
+            return;
+        }
+        if self.update_cancel.is_some() {
+            return;
+        }
+        let Some(release) = self.update_release.clone() else {
+            self.update_message(serde_json::json!({
+                "type": "error",
+                "message": "Check for updates before starting a download."
+            }));
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(cancel.clone());
+        self.update_message(serde_json::json!({
+            "type": "downloading",
+            "version": release.version,
+            "downloaded": 0,
+            "total": release.size
+        }));
+        let proxy = self.proxy.clone();
+        let worker_cancel = cancel.clone();
+        let result = std::thread::Builder::new()
+            .name("meow-update-download".into())
+            .spawn(move || {
+                let mut last_reported = 0u64;
+                let result = updater::download(&release, &worker_cancel, |downloaded, total| {
+                    if downloaded.saturating_sub(last_reported) >= 256 * 1024
+                        || downloaded == total
+                    {
+                        last_reported = downloaded;
+                        let _ = proxy.send_event(Ev::UpdateProgress(downloaded, total));
+                    }
+                });
+                let canceled = worker_cancel.load(Ordering::Relaxed);
+                let _ = proxy.send_event(Ev::UpdateDownloaded(result, canceled));
+            });
+        if let Err(error) = result {
+            self.update_cancel = None;
+            self.update_message(serde_json::json!({
+                "type": "error",
+                "message": format!("Could not start update download: {error}")
+            }));
+        }
+    }
+
     fn key(&mut self, cmd: &str) {
         match cmd {
             "newtab" | "closetab" | "focusaddr" | "reload" | "back" | "forward"
@@ -1588,6 +1691,20 @@ impl App {
         if !trusted {
             return;
         }
+        if from.is_none() && cmd == "update-check" {
+            self.check_updates(msg["silent"].as_bool().unwrap_or(false));
+            return;
+        }
+        if from.is_none() && cmd == "update-install" {
+            self.download_update();
+            return;
+        }
+        if from.is_none() && cmd == "update-cancel" {
+            if let Some(cancel) = &self.update_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let id_arg = msg["id"].as_u64().map(|v| v as u32);
         if from.is_none() && cmd == "ui-show" {
             let Some(ui_id) = msg["id"].as_u64() else {
@@ -1608,6 +1725,7 @@ impl App {
                     msg["renderer"].as_str().unwrap_or("webview"),
                     msg["epoch"].as_u64().unwrap_or(0),
                     msg["history"].as_str().unwrap_or(""),
+                    msg["color_scheme"].as_str().unwrap_or("light"),
                 );
             }
             return;
@@ -1935,6 +2053,106 @@ impl App {
                 self.push_state();
                 self.push_downloads();
             }
+            Ev::UpdateChecked(result, silent) => {
+                self.update_checking = false;
+                match result {
+                    Ok(updater::Check::Available(release)) => {
+                        self.update_release = Some(release.clone());
+                        self.update_message(serde_json::json!({
+                            "type": "available",
+                            "version": release.version,
+                            "notes": release.notes,
+                            "size": release.size,
+                            "silent": silent
+                        }));
+                    }
+                    Ok(updater::Check::UpToDate) => {
+                        self.update_release = None;
+                        self.update_message(serde_json::json!({
+                            "type": "up-to-date",
+                            "silent": silent
+                        }));
+                    }
+                    Err(error) => {
+                        self.update_release = None;
+                        self.update_message(serde_json::json!({
+                            "type": "error",
+                            "silent": silent,
+                            "message": error
+                        }));
+                    }
+                }
+            }
+            Ev::UpdateProgress(downloaded, total) => {
+                self.update_message(serde_json::json!({
+                    "type": "progress",
+                    "downloaded": downloaded,
+                    "total": total
+                }));
+            }
+            Ev::UpdateDownloaded(result, canceled) => {
+                self.update_cancel = None;
+                if canceled {
+                    if let Ok(path) = result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    self.update_message(serde_json::json!({ "type": "canceled" }));
+                    return;
+                }
+                match result {
+                    Err(error) => self.update_message(serde_json::json!({
+                        "type": "error",
+                        "message": error
+                    })),
+                    Ok(path) => {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let browser_path = match std::env::current_exe() {
+                                Ok(path) => path,
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(path);
+                                    self.update_message(serde_json::json!({
+                                        "type": "error",
+                                        "message": format!("Could not locate the running browser: {error}")
+                                    }));
+                                    return;
+                                }
+                            };
+                            let mut command = Command::new(&path);
+                            command
+                                .arg("--meow-update")
+                                .arg(std::process::id().to_string())
+                                .arg(browser_path)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(0x08000000);
+                            match command.spawn() {
+                                Ok(_) => {
+                                    self.update_message(serde_json::json!({ "type": "installing" }));
+                                    let _ = self.proxy.send_event(Ev::Quit);
+                                }
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(path);
+                                    self.update_message(serde_json::json!({
+                                        "type": "error",
+                                        "message": format!("Could not start the verified installer: {error}")
+                                    }));
+                                }
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = std::fs::remove_file(path);
+                            self.update_message(serde_json::json!({
+                                "type": "error",
+                                "message": "In-app updates are currently supported on Windows only."
+                            }));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1990,9 +2208,13 @@ fn main() {
     let profile = Profile::load();
     let mut ctx = WebContext::new(Some(data));
     let (w, h) = host.size();
-    let start = std::env::args()
-        .nth(1)
-        .map(|a| util::resolve(&a, profile.settings.engine))
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let update_complete = args.iter().any(|arg| arg == "--meow-update-complete");
+    let update_failed = args.iter().any(|arg| arg == "--meow-update-failed");
+    let start = args
+        .iter()
+        .find(|arg| !arg.starts_with("--meow-update-"))
+        .map(|arg| util::resolve(arg, profile.settings.engine))
         .unwrap_or_else(|| util::internal("newtab"));
     let ui_start = util::internal_page(&start)
         .map(|page| format!("meow://{page}"))
@@ -2003,17 +2225,25 @@ window.meowStartUrl={start};
 window.meowDesktop={{
  windowsTitle:{windows_title},
  caption:()=>{{}},
- show:(id,url,live,epoch,renderer,history)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer,history}})),
+ show:(id,url,live,epoch,renderer,history,color_scheme)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer,history,color_scheme}})),
  viewport:(x,y,width,height)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-bounds",x,y,width,height}})),
  input:event=>window.ipc.postMessage(JSON.stringify({{cmd:"engine-input",event}})),
  resetEngine:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
  reload:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
  window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),
+ updateSupported:{update_supported},
+ version:{version},
+ updateComplete:{update_complete},
+ updateFailed:{update_failed},
  listen:fn=>{{window.meowEngineListener=fn}}
 }};
 "#,
         start = serde_json::to_string(&ui_start).expect("start URL"),
         windows_title = cfg!(windows),
+        update_supported = cfg!(windows),
+        version = serde_json::to_string(env!("CARGO_PKG_VERSION")).expect("version"),
+        update_complete = update_complete,
+        update_failed = update_failed,
     );
 
     let toolbar_init = format!(
@@ -2057,6 +2287,9 @@ window.meowDesktop={{
         profile,
         menu_open: false,
         overlays: Vec::new(),
+        update_release: None,
+        update_checking: false,
+        update_cancel: None,
         debug,
     };
     app.relayout();

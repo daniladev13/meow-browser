@@ -40,6 +40,7 @@ struct Tab {
     history: Vec<String>,
     offsets: Vec<Option<f32>>,
     restore: Option<f32>,
+    scroll_drag_offset: Option<f32>,
     cached: usize,
     pos: usize,
     page: Page,
@@ -67,21 +68,22 @@ impl Tab {
         self.js = None;
         self.js_error = None;
         self.logs.clear();
-        let src = if let Some(code) = &self.editor {
-            Arc::new(javascript::Source {
+        let mut src = if let Some(code) = &self.editor {
+            javascript::Source {
                 html: code.clone(),
                 ..Default::default()
-            })
+            }
         } else if let Some(source) = &self.page.source {
-            source.clone()
+            (**source).clone()
         } else {
             return;
         };
+        src.color_scheme=self.page.viewport.color_scheme;
         match javascript::Session::start_for(
             self.id,
             self.job,
             self.page.url.clone(),
-            src,
+            Arc::new(src),
             ctx.clone(),
         ) {
             Ok(session) => self.js = Some(session),
@@ -103,8 +105,11 @@ impl Tab {
                 let navigation=frame.navigation.take();
                 let failed=frame.logs.iter().any(|message|message.starts_with("JavaScript:"));
                 if !(failed&&frame.page.blocks.is_empty()&&!self.page.blocks.is_empty()) {
+                    frame.page.viewport.color_scheme=self.page.viewport.color_scheme;
                     frame.page.source = self.page.source.take();
                     frame.page.url = self.page.url.clone();
+                    frame.page.media_csp=std::mem::take(&mut self.page.media_csp);
+                    crate::render::layout::preserve_form_values(&mut self.page,&mut frame.page,true);
                     self.page = frame.page;
                 }
                 self.logs = frame.logs;
@@ -235,7 +240,7 @@ impl Tab {
         }
         self.pos = self.history.len() - 1
     }
-    fn receive(&mut self, id: u64, msg: Output, ctx: &Context, active: bool) {
+    fn receive(&mut self, id: u64, msg: Output, ctx: &Context, active: bool, color_scheme: crate::css::ColorScheme) {
         if self.job != id || self.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -244,7 +249,8 @@ impl Tab {
                 self.error = Some(err);
                 self.loading = false;
             }
-            Output::Ready(page, elapsed)|Output::Preview(page, elapsed) => {
+            Output::Ready(mut page, elapsed)|Output::Preview(mut page, elapsed) => {
+                page.viewport.color_scheme=color_scheme;
                 if self.address == self.history[self.pos] {
                     self.address = page.url.clone()
                 }
@@ -378,6 +384,7 @@ impl App {
             tab.page.url=url;
             return;
         }
+        tab.scroll_drag_offset=None;
         tab.restore = if mode == Navigation::Visit {
             None
         } else {
@@ -486,7 +493,7 @@ impl App {
         while let Ok(Message(id, msg)) = self.pool.rx.try_recv() {
             let active = self.tabs[self.active].job == id;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.job == id) {
-                t.receive(id, msg, ctx, active)
+                t.receive(id, msg, ctx, active, crate::css::ColorScheme::Light)
             }
         }
     }
@@ -778,6 +785,7 @@ impl App {
                             query: &query,
                             target: if ready { tab.fragment.take() } else { None },
                             clicked: None,
+                            media: None,
                             matches: 0,
                             selected: tab.selected,
                             seek: tab.seek,
@@ -830,6 +838,7 @@ impl eframe::App for App {
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = [
+        ("arial", r"C:\Windows\Fonts\arial.ttf"),
         ("segoeui", r"C:\Windows\Fonts\segoeui.ttf"),
         ("yahei", r"C:\Windows\Fonts\msyh.ttc"),
         ("malgun", r"C:\Windows\Fonts\malgun.ttf"),
@@ -842,7 +851,9 @@ fn setup_fonts(ctx: &egui::Context) {
                 std::sync::Arc::new(egui::FontData::from_owned(bytes)),
             );
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(fam).or_default().push(name.into());
+                let family=fonts.families.entry(fam.clone()).or_default();
+                if name=="arial"&&fam==egui::FontFamily::Proportional{family.insert(0,name.into());}
+                else{family.push(name.into());}
             }
         }
     }
@@ -884,10 +895,10 @@ mod tests {
         let ctx = Context::default();
         let mut tab = Tab::default();
         tab.job = 5;
-        tab.receive(4, Output::Failed("old".into()), &ctx, true);
+        tab.receive(4, Output::Failed("old".into()), &ctx, true, crate::css::ColorScheme::Light);
         assert!(tab.error.is_none());
         tab.stop();
-        tab.receive(5, Output::Failed("cancel".into()), &ctx, true);
+        tab.receive(5, Output::Failed("cancel".into()), &ctx, true, crate::css::ColorScheme::Light);
         assert!(tab.error.is_none());
         for url in ["a", "b", "c"] {
             tab.push(url.into())
@@ -919,6 +930,7 @@ mod tests {
             ),
             &ctx,
             false,
+            crate::css::ColorScheme::Light,
         );
         assert!(tab.js.is_none());
         tab.start_remote_js_if_needed(&ctx);

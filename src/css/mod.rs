@@ -1,10 +1,15 @@
 //! Bounded author stylesheet cascade for the native Meow renderer.
-use crate::html::{Element, Node};
+use crate::html::Element;
+#[cfg(test)] use crate::html::Node;
 use egui::Color32;
 use std::collections::HashMap;
+const MAX_SELECTOR_CHECKS: usize = 2_000_000;
+const MAX_SELECTOR_CHECKS_PER_ELEMENT: usize = 32;
 pub mod geometry;
 pub mod background;
-pub use geometry::{BoxModel,Length,Viewport,length};
+mod servo_selectors;
+mod syntax;
+pub use geometry::{BoxModel,ColorScheme,Length,Viewport,length};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -35,11 +40,36 @@ pub enum Position {
     Absolute,
     Fixed,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+impl WhiteSpace {
+    pub fn preserves_spaces(self) -> bool {
+        matches!(self, Self::Pre | Self::PreWrap | Self::BreakSpaces)
+    }
+
+    pub fn preserves_newlines(self) -> bool {
+        matches!(self, Self::Pre | Self::PreWrap | Self::PreLine | Self::BreakSpaces)
+    }
+
+    pub fn wraps(self) -> bool {
+        matches!(self, Self::Normal | Self::PreWrap | Self::PreLine | Self::BreakSpaces)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridTrack {
     Auto,
     Fixed(Length),
     Fraction(f32),
+    MinFraction(Length,f32),
+    AutoRepeat(Length,f32,bool),
 }
 #[derive(Clone, Debug, Default)]
 pub struct Style {
@@ -55,8 +85,9 @@ pub struct Style {
     pub mono: bool,
     pub underline: bool,
     pub strike: bool,
-    pub pre: bool,
+    pub white_space: WhiteSpace,
     pub hidden: bool,
+    pub list_marker_hidden: bool,
     pub block: Option<bool>,
     pub align: i8,
     pub padding: f32,
@@ -75,6 +106,8 @@ pub struct Style {
     pub justify_content: i8,
     pub align_items: i8,
     pub grid_columns: Vec<GridTrack>,
+    pub grid_areas: Vec<Vec<String>>,
+    pub grid_area: Option<String>,
     pub overflow: Overflow,
     pub position: Position,
     pub inset: [Option<Length>; 4],
@@ -104,6 +137,8 @@ impl Style {
             justify_content: 0,
             align_items: 0,
             grid_columns: Vec::new(),
+            grid_areas: Vec::new(),
+            grid_area: None,
             overflow: Overflow::Visible,
             position: Position::Static,
             inset: [None; 4],
@@ -120,19 +155,11 @@ impl Style {
         }
     }
 }
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-enum Combinator {
-    #[default]
-    Descendant,
-    Child,
-    Adjacent,
-    Sibling,
-}
 #[derive(Debug)]
 struct Rule {
-    parts: Vec<(String, Combinator)>,
-    priority: (u16, u16, u16),
-    props: Vec<(String, String, bool)>,
+    selector: servo_selectors::Compiled,
+    priority: (u16,u16,u16),
+    props: Vec<(String,String,bool)>,
 }
 #[derive(Default)]
 pub struct Sheet {
@@ -160,182 +187,10 @@ fn split_top(s: &str, delimiter: char) -> Vec<&str> {
     }
     output.push(&s[begin..]); output
 }
-fn declarations(s: &str) -> Vec<(String, String, bool)> {
-    split_top(s, ';').into_iter().take(160).filter_map(|pair| {
-        let (k, v) = pair.split_once(':')?;
-        let k = k.trim();
-        if k.is_empty() || k.len() > 80 || v.len() > if k.starts_with("background")||k.starts_with("--"){64*1024}else{512} { return None; }
-        let mut v = v.trim().to_owned();
-        let imp = v.to_ascii_lowercase().ends_with("!important");
-        if imp { v.truncate(v.len()-10); }
-        Some((if k.starts_with("--") { k.to_owned() } else { k.to_ascii_lowercase() }, v.trim().to_owned(), imp))
-    }).collect()
-}
-fn attribute(s: &str, el: &Element) -> bool {
-    let s = s.trim();
-    let Some(i) = s.find('=') else { return el.attr(&s.to_ascii_lowercase()).is_some(); };
-    let left = s[..i].trim_end();
-    let mut right = s[i+1..].trim();
-    let flag = right.ends_with(" i") || right.ends_with(" I");
-    if flag || right.ends_with(" s") || right.ends_with(" S") { right = right[..right.len()-2].trim_end(); }
-    let right = right.strip_prefix('"').and_then(|v|v.strip_suffix('"'))
-        .or_else(||right.strip_prefix('\'').and_then(|v|v.strip_suffix('\''))).unwrap_or(right);
-    let op = left.chars().last().filter(|c|matches!(c,'~'|'|'|'^'|'$'|'*'));
-    let name = if op.is_some() {left[..left.len()-1].trim_end()}else{left};
-    let Some(value)=el.attr(&name.to_ascii_lowercase()) else{return false};
-    let (value,right)=if flag{(value.to_ascii_lowercase(),right.to_ascii_lowercase())}else{(value.to_owned(),right.to_owned())};
-    match op {
-        Some('~')=>!right.is_empty()&&value.split_ascii_whitespace().any(|v|v==right),
-        Some('|')=>value==right||value.strip_prefix(&right).is_some_and(|v|v.starts_with('-')),
-        Some('^')=>!right.is_empty()&&value.starts_with(&right),
-        Some('$')=>!right.is_empty()&&value.ends_with(&right),
-        Some('*')=>!right.is_empty()&&value.contains(&right),
-        _=>value==right
-    }
-}
-fn nth_matches(expression: &str, position: usize) -> bool {
-    if position == 0 { return false; }
-    let expression = expression.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
-    if expression == "odd" { return position % 2 == 1; }
-    if expression == "even" { return position % 2 == 0; }
-    if let Ok(value) = expression.parse::<i64>() { return value == position as i64; }
-    let Some((a, b)) = expression.split_once('n') else { return false; };
-    let a = match a {
-        "" | "+" => 1,
-        "-" => -1,
-        value => match value.parse::<i64>() { Ok(value) => value, Err(_) => return false },
-    };
-    let b = if b.is_empty() { 0 } else { match b.parse::<i64>() { Ok(value) => value, Err(_) => return false } };
-    let difference = position as i64 - b;
-    if a == 0 { difference == 0 } else { difference % a == 0 && difference / a >= 0 }
-}
-
-fn simple(selector: &str, el: &Element, siblings: &[Node]) -> bool {
-    if selector.len() > 256 { return false; }
-    let mut s=selector;
-    while !s.is_empty() {
-        let prefix=s.as_bytes()[0];
-        if prefix==b'[' {
-            let Some(end)=s.find(']') else{return false};
-            if !attribute(&s[1..end],el){return false}
-            s=&s[end+1..];continue
-        }
-        if prefix==b':' {
-            let tail=&s[1..];
-            let name_end=tail.find(|c:char|!c.is_ascii_alphanumeric()&&c!='-').unwrap_or(tail.len());
-            let name=&tail[..name_end];
-            if matches!(name,"not"|"is"|"where"|"nth-child"|"nth-last-child"|"nth-of-type"|"nth-last-of-type")&&tail.as_bytes().get(name_end)==Some(&b'(') {
-                let body=&tail[name_end+1..];let(mut depth,mut quote,mut escaped)=(1usize,None,false);let mut end=None;
-                for (index,ch) in body.char_indices(){
-                    if escaped{escaped=false;continue}
-                    if ch=='\\'{escaped=true;continue}
-                    if let Some(q)=quote{if ch==q{quote=None}continue}
-                    if matches!(ch,'\''|'"'){quote=Some(ch);continue}
-                    if ch=='('{depth+=1}else if ch==')'{depth-=1;if depth==0{end=Some(index);break}}
-                }
-                let Some(end)=end else{return false};
-                let argument=body[..end].trim();if argument.is_empty(){return false}
-                if name.starts_with("nth-") {
-                    let (mut element_index,mut element_total,mut type_index,mut type_total)=(0usize,0usize,0usize,0usize);
-                    for node in siblings {
-                        if let Node::Element(sibling)=node {
-                            element_total+=1;
-                            if sibling.tag.eq_ignore_ascii_case(&el.tag) { type_total+=1; }
-                            if std::ptr::eq(sibling,el) { element_index=element_total;type_index=type_total; }
-                        }
-                    }
-                    if element_index==0 { return false; }
-                    let position=match name {
-                        "nth-child"=>element_index,
-                        "nth-last-child"=>element_total-element_index+1,
-                        "nth-of-type"=>type_index,
-                        _=>type_total-type_index+1,
-                    };
-                    if !nth_matches(argument,position){return false}
-                } else {
-                    let matched=split_top(argument,',').iter().any(|part|simple(part.trim(),el,siblings));
-                    if (name=="not"&&matched)||(name!="not"&&!matched){return false}
-                }
-                s=&tail[name_end+2+end..];continue
-            }
-        }
-        let start=usize::from(matches!(prefix,b'.'|b'#'|b':'));
-        let next=s[start..].find(['.','#','[',':']).map_or(s.len(),|p|p+start);
-        let token=&s[start..next];
-        if token.is_empty() || !match prefix {
-            b'#'=>el.attr("id")==Some(token),
-            b'.'=>el.attr("class").is_some_and(|c|c.split_ascii_whitespace().any(|v|v==token)),
-            b':'=>match token {
-                "root"=>el.tag=="html",
-                "link"|"any-link"=>matches!(el.tag.as_str(),"a"|"area")&&el.attr("href").is_some(),
-                "disabled"=>el.attr("disabled").is_some(),
-                "enabled"=>el.attr("disabled").is_none(),
-                "required"=>el.attr("required").is_some(),
-                "optional"=>el.attr("required").is_none(),
-                "checked"=>el.attr("checked").is_some()||el.attr("selected").is_some(),
-                "empty"=>el.children.is_empty(),
-                "first-child"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling)=>Some(sibling),_=>None}).next().is_some_and(|first|std::ptr::eq(first,el)),
-                "last-child"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling)=>Some(sibling),_=>None}).last().is_some_and(|last|std::ptr::eq(last,el)),
-                "only-child"=>siblings.iter().filter(|node|matches!(node,Node::Element(_))).count()==1&&siblings.iter().any(|node|matches!(node,Node::Element(sibling) if std::ptr::eq(sibling,el))),
-                "first-of-type"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag)=>Some(sibling),_=>None}).next().is_some_and(|first|std::ptr::eq(first,el)),
-                "last-of-type"=>siblings.iter().filter_map(|node|match node{Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag)=>Some(sibling),_=>None}).last().is_some_and(|last|std::ptr::eq(last,el)),
-                "only-of-type"=>siblings.iter().filter(|node|matches!(node,Node::Element(sibling) if sibling.tag.eq_ignore_ascii_case(&el.tag))).count()==1&&siblings.iter().any(|node|matches!(node,Node::Element(sibling) if std::ptr::eq(sibling,el))),
-                _=>false
-            },
-            _=>token=="*"||el.tag.eq_ignore_ascii_case(token)
-        } {return false}
-        s=&s[next..];
-    }
-    true
-}
-fn compounds(s: &str) -> Option<Vec<(String, Combinator)>> {
-    if s.len() > 256 { return None; }
-    let (mut parts, mut token, mut depth, mut quote, mut relation) =
-        (Vec::new(), String::new(), 0usize, None, Combinator::Descendant);
-    let flush = |token: &mut String, parts: &mut Vec<(String, Combinator)>, relation: &mut Combinator| {
-        if !token.is_empty() {
-            parts.push((std::mem::take(token), *relation));
-            *relation = Combinator::Descendant;
-        }
-    };
-    for c in s.chars() {
-        if let Some(q) = quote {
-            token.push(c);
-            if c == q { quote = None; }
-            continue;
-        }
-        if depth > 0 && matches!(c, '\'' | '"') {
-            quote = Some(c);
-            token.push(c);
-            continue;
-        }
-        match c {
-            '[' | '(' => { depth += 1; token.push(c); }
-            ']' | ')' if depth > 0 => { depth -= 1; token.push(c); }
-            '>' | '+' | '~' if depth == 0 => {
-                flush(&mut token, &mut parts, &mut relation);
-                if parts.is_empty() || relation != Combinator::Descendant { return None; }
-                relation = match c {
-                    '>' => Combinator::Child,
-                    '+' => Combinator::Adjacent,
-                    _ => Combinator::Sibling,
-                };
-            }
-            c if c.is_whitespace() && depth == 0 => flush(&mut token, &mut parts, &mut relation),
-            c if depth > 0 || c.is_alphanumeric() || ".#-_*:$%".contains(c) => token.push(c),
-            _ => return None,
-        }
-    }
-    flush(&mut token, &mut parts, &mut relation);
-    if depth != 0 || quote.is_some() || relation != Combinator::Descendant || parts.is_empty() || parts.len() > 12 {
-        None
-    } else {
-        Some(parts)
-    }
-}
-
+fn declarations(s:&str)->Vec<(String,String,bool)>{syntax::declarations(s)}
 fn supports_matches(query: &str) -> bool {
     let q = query.trim().to_ascii_lowercase();
+    if let Some(selector)=q.strip_prefix("selector(").and_then(|s|s.strip_suffix(')')){return servo_selectors::Compiled::new(selector).is_some()}
     if let Some(rest) = q.strip_prefix("not ") { return !supports_matches(rest); }
     if let Some(parts) = q.split_once(" and ") { return supports_matches(parts.0) && supports_matches(parts.1); }
     if let Some(parts) = q.split_once(" or ") { return supports_matches(parts.0) || supports_matches(parts.1); }
@@ -366,48 +221,14 @@ fn resolve_vars(value:&str,vars:&HashMap<String,String>,depth:u8)->Option<String
     resolve_vars(&joined,vars,depth+1)
 }
 impl Rule {
-    fn new(s: &str, props: &[(String, String, bool)]) -> Option<Self> {
-        let parts=compounds(s)?;
-        let mut rank=(0,0,0);
-        for (p,_) in &parts {
-            let (mut inside,mut quote)=(false,None);
-            for c in p.chars(){
-                if let Some(q)=quote {if c==q{quote=None}continue}
-                if inside && matches!(c,'\''|'"'){quote=Some(c);continue}
-                match c{'['=>{rank.1+=1;inside=true},']'=>inside=false,'#' if !inside=>rank.0+=1,'.'|':' if !inside=>rank.1+=1,_=>{}}
-            }
-            rank.2+=u16::from(!p.starts_with(['.','#','*','[',':']));
-        }
-        Some(Self {
-            parts,
-            priority: rank,
-            props: props.to_vec(),
-        })
+    fn new(selector:&str,props:&[(String,String,bool)])->Option<Self>{
+        let selector=servo_selectors::Compiled::new(selector)?;
+        let priority=selector.specificity;
+        Some(Self{selector,priority,props:props.to_vec()})
     }
-    fn matches(&self, el: &Element, anc: &[&Element]) -> bool {
-        fn previous<'a>(el: &'a Element, anc: &[&'a Element]) -> Vec<&'a Element> {
-            let Some(parent) = anc.last() else { return Vec::new() };
-            let mut found = Vec::new();
-            for node in &parent.children {
-                if let Node::Element(sibling) = node {
-                    if std::ptr::eq(sibling, el) { break; }
-                    found.push(sibling);
-                }
-            }
-            found
-        }
-        fn visit(parts: &[(String, Combinator)], index: usize, el: &Element, anc: &[&Element]) -> bool {
-            let siblings = anc.last().map_or(&[][..], |parent| parent.children.as_slice());
-            if !simple(&parts[index].0, el, siblings) { return false; }
-            if index == 0 { return true; }
-            match parts[index].1 {
-                Combinator::Child => anc.last().is_some_and(|parent| visit(parts, index - 1, parent, &anc[..anc.len() - 1])),
-                Combinator::Descendant => (0..anc.len()).rev().any(|i| visit(parts, index - 1, anc[i], &anc[..i])),
-                Combinator::Adjacent => previous(el, anc).last().is_some_and(|sibling| visit(parts, index - 1, sibling, anc)),
-                Combinator::Sibling => previous(el, anc).iter().rev().any(|sibling| visit(parts, index - 1, sibling, anc)),
-            }
-        }
-        visit(&self.parts, self.parts.len() - 1, el, anc)
+    #[cfg(test)]
+    fn matches(&self,el:&Element,anc:&[&Element])->bool{
+        self.selector.matches(el,anc,&std::cell::Cell::new(4096))
     }
 }
 impl Sheet {
@@ -417,89 +238,68 @@ impl Sheet {
     }
     pub fn set_base(&mut self,base:&str){self.document_base=base.to_owned();}
     pub fn add(&mut self,src:&str){let base=self.document_base.clone();self.add_from(src,&base)}
-    pub fn add_from(&mut self, src: &str, base:&str) {
-        let mut clean = String::new();
-        let mut rest = src;
-        while let Some((before, after)) = rest.split_once("/*") {
-            clean.push_str(before);
-            rest = after.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+    pub fn add_from(&mut self,src:&str,base:&str){self.add_inner(src,0,base)}
+    fn condition(&self,name:&str,query:&str)->bool{
+        match name{
+            "media"=>geometry::media_matches(query,self.viewport),
+            "supports"=>supports_matches(query),
+            "container"=>query.find('(').is_some_and(|start|geometry::media_matches(&query[start..],self.viewport)),
+            "layer"=>true,
+            _=>false,
         }
-        clean.push_str(rest);
-        self.add_inner(&clean,0,base);
     }
-    fn add_inner(&mut self,clean:&str,level:u8,base:&str){
-        if level>=8||self.rules.len()>=2048{return}
-        let mut quote=None;let mut escaped=false;
-        let mut cursor = 0;
-        let mut depth = 0;
-        let mut begin = 0;
-        let mut header = "";
-        for (i,c) in clean.char_indices(){
-            if escaped {escaped=false;continue}
-            if c=='\\'{escaped=true;continue}
-            if let Some(q)=quote{if c==q{quote=None}continue}
-            if matches!(c,'\''|'"'){quote=Some(c);continue}
-            match c {
-                ';' if depth == 0 => cursor = i + 1,
-                '{' => {
-                    if depth == 0 {
-                        header = clean[cursor..i].trim();
-                        begin = i + 1
-                    }
-                    depth += 1
-                }
-                '}' if depth > 0 => {
-                    depth -= 1;
-                    if depth == 0 {
-                        cursor = i + 1;
-                        let at_rule=header.to_ascii_lowercase();
-                        if let Some(query)=at_rule.strip_prefix("@media") {
-                            if geometry::media_matches(query,self.viewport){self.add_inner(&clean[begin..i],level+1,base)}
-                            continue;
-                        }
-                        if let Some(query)=at_rule.strip_prefix("@supports") {
-                            if supports_matches(query){self.add_inner(&clean[begin..i],level+1,base)}
-                            continue;
-                        }
-                        if let Some(query)=at_rule.strip_prefix("@container") {
-                            // Container geometry is not part of the current layout tree;
-                            // viewport width is the least surprising bounded approximation.
-                            if let Some(start)=query.find('(') {
-                                if geometry::media_matches(&query[start..],self.viewport){self.add_inner(&clean[begin..i],level+1,base)}
-                            }
-                            continue;
-                        }
-                        if at_rule.starts_with("@layer") {
-                            self.add_inner(&clean[begin..i],level+1,base);
-                            continue;
-                        }
-                        if header.starts_with('@') {continue;}
-                        let mut props = declarations(&clean[begin..i]);
-                        for (key,value,_) in &mut props{if key.starts_with("background")||key.starts_with("--"){*value=background::absolute_urls(value,base);}}
-                        if props.is_empty() {
-                            continue;
-                        }
-                        for sel in split_top(header,',').into_iter().take(24) {
-                            if self.rules.len() >= 2048 {
-                                return;
-                            }
-                            if let Some(r) = Rule::new(sel.trim(), &props) {
-                                let tail = &r.parts.last().unwrap().0;
-                                let key = if tail.contains(['[',':']) { "*".into() } else if let Some((_, id)) = tail.split_once('#') {
-                                    format!("#{}", id.split(['.', '#']).next().unwrap())
-                                } else if let Some((_, class)) = tail.split_once('.') {
-                                    format!(".{}", class.split('.').next().unwrap())
-                                } else {
-                                    tail.to_ascii_lowercase()
-                                };
-                                self.index.entry(key).or_default().push(self.rules.len());
-                                self.rules.push(r)
-                            }
-                        }
-                    }
-                }
-                _ => {}
+    fn add_inner(&mut self,css:&str,level:u8,base:&str){
+        if level>=8||self.rules.len()>=4096{return}
+        for item in syntax::stylesheet(css){
+            match item{
+                syntax::Item::Style{selector,body}=>self.add_style(&selector,&body,level,base),
+                syntax::Item::At{name,prelude,body:Some(body)} if self.condition(&name,&prelude)=>self.add_inner(&body,level+1,base),
+                _=>{}
             }
+        }
+    }
+    fn add_style(&mut self,selector:&str,body:&str,level:u8,base:&str){
+        if level>=8||self.rules.len()>=4096{return}
+        let mut props=Vec::new();
+        for item in syntax::body(body,true){
+            match item{
+                syntax::Item::Declaration(mut property)=>{
+                    if props.len()>=160{continue}
+                    if property.0.starts_with("background")||property.0.starts_with("--"){property.1=background::absolute_urls(&property.1,base);}
+                    props.push(property);
+                }
+                other=>{
+                    self.add_rules(selector,&props);props.clear();
+                    match other{
+                        syntax::Item::Style{selector:nested,body}=>{
+                            let parent=format!(":is({selector})");
+                            for child in split_top(&nested,',').into_iter().take(24){
+                                let child=child.trim();
+                                let combined=if child.contains('&'){child.replace('&',&parent)}else{format!("{parent} {child}")};
+                                if combined.len()<=512{self.add_style(&combined,&body,level+1,base)}
+                            }
+                        }
+                        syntax::Item::At{name,prelude,body:Some(body)} if self.condition(&name,&prelude)=>self.add_style(selector,&body,level+1,base),
+                        _=>{}
+                    }
+                }
+            }
+        }
+        self.add_rules(selector,&props);
+    }
+    fn add_rules(&mut self,selector:&str,props:&[(String,String,bool)]){
+        if props.is_empty(){return}
+        let mut parsed=Vec::new();
+        // Invalid selector lists fail as a whole; :is()/:where() use Servo's
+        // own forgiving parsing rules.
+        for selector in split_top(selector,',').into_iter().take(24){
+            let Some(rule)=Rule::new(selector.trim(),props)else{return};
+            parsed.push(rule);
+        }
+        for rule in parsed{
+            if self.rules.len()>=4096{return}
+            self.index.entry(rule.selector.key.clone()).or_default().push(self.rules.len());
+            self.rules.push(rule);
         }
     }
     pub fn apply(&mut self, el: &Element, anc: &[&Element], s: &mut Style) {
@@ -537,13 +337,20 @@ impl Sheet {
         // Restore source order before resolving ties in specificity.
         candidates.sort_unstable();
         candidates.dedup();
+        let mut element_budget=MAX_SELECTOR_CHECKS_PER_ELEMENT;
         for idx in candidates {
             let rule = &self.rules[idx];
-            if self.checks >= 2_000_000 {
+            if self.checks >= MAX_SELECTOR_CHECKS||element_budget==0 {
                 break;
             }
-            self.checks += 1;
-            if rule.matches(el, anc) {
+            let limit=element_budget.min(MAX_SELECTOR_CHECKS-self.checks);
+            let budget=std::cell::Cell::new(limit);
+            let matched=rule.selector.matches(el,anc,&budget);
+            let used=limit-budget.get();
+            if used==0{break}
+            element_budget-=used;
+            self.checks+=used;
+            if matched {
                 insert(&rule.props, false, rule.priority)
             }
         }
@@ -616,6 +423,7 @@ impl Sheet {
             Some("inline" | "inline-block") => s.block = Some(false),
             _ => {}
         }
+        if let Some(value)=get("list-style-type").or_else(||get("list-style")){s.list_marker_hidden=value.split_ascii_whitespace().any(|v|v=="none");}
         if matches!(get("visibility"), Some("hidden" | "collapse")) {
             s.hidden = true
         }
@@ -634,7 +442,15 @@ impl Sheet {
             s.strike = v.contains("line-through")
         }
         if let Some(v) = get("white-space") {
-            s.pre = v.starts_with("pre")
+            match v {
+                "normal" | "initial" => s.white_space = WhiteSpace::Normal,
+                "nowrap" => s.white_space = WhiteSpace::Nowrap,
+                "pre" => s.white_space = WhiteSpace::Pre,
+                "pre-wrap" => s.white_space = WhiteSpace::PreWrap,
+                "pre-line" => s.white_space = WhiteSpace::PreLine,
+                "break-spaces" => s.white_space = WhiteSpace::BreakSpaces,
+                _ => {}
+            }
         }
         if let Some(v) = get("text-align") {
             s.align = match v {
@@ -653,7 +469,8 @@ impl Sheet {
             "center"=>1,"flex-end"|"end"=>2,"space-between"=>3,"space-around"=>4,"space-evenly"=>5,_=>0
         }; }
         if let Some(v)=get("align-items").or_else(|| get("place-items")) { s.align_items=match v {
-            "center"=>1,"flex-end"|"end"=>2,"stretch"=>3,_=>0
+            "center"=>1,"flex-end"|"end"|"self-end"=>2,"stretch"=>3,
+            "flex-start"|"start"|"self-start"=>4,_=>0
         }; }
         if let Some(v)=get("place-content") {
             s.justify_content=match v {"center"=>1,"end"|"flex-end"=>2,"space-between"=>3,"space-around"=>4,"space-evenly"=>5,_=>s.justify_content};
@@ -687,7 +504,15 @@ impl Sheet {
             if let Some(v)=long_shrink{s.flex_shrink=v.clamp(0.,100.);}
             if let Some(v)=long_basis{s.flex_basis=Some(v);}
         }
-        if let Some(v)=get("grid-template-columns") { s.grid_columns=grid_tracks(v,font,root,self.viewport); }
+        let template=get("grid-template");
+        let columns=get("grid-template-columns").or_else(||template.and_then(|v|v.split_once('/').map(|(_,columns)|columns)));
+        if let Some(v)=columns{s.grid_columns=grid_tracks(v,font,root,self.viewport);}
+        let areas=get("grid-template-areas").or_else(||template.map(|v|v.split_once('/').map_or(v,|(rows,_)|rows)));
+        if let Some(v)=areas{s.grid_areas=grid_areas(v);}
+        s.grid_area=get("grid-area").and_then(|v|{
+            let name=v.trim();
+            (!name.is_empty()&&name.len()<=80&&name.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|'-'))&&name!="auto").then(||name.to_owned())
+        });
         if let Some(v)=get("overflow").or_else(||get("overflow-x")).or_else(||get("overflow-y")) {
             s.overflow=match v {"hidden"|"clip"=>Overflow::Hidden,"scroll"=>Overflow::Scroll,"auto"=>Overflow::Auto,_=>Overflow::Visible};
         }
@@ -829,18 +654,49 @@ fn css_words(s:&str)->Vec<&str>{
     }
     if let Some(a)=start{out.push(&s[a..])}out
 }
-fn grid_tracks(template: &str,font:f32,root:f32,vp:Viewport) -> Vec<GridTrack> {
-    let template=template.trim();
-    if let Some(spec)=template.strip_prefix("repeat(").and_then(|s|s.strip_suffix(')')).and_then(|s|s.split_once(',')) {
-        let count=spec.0.trim().parse::<usize>().unwrap_or(1).clamp(1,12);
-        let tracks=grid_tracks(spec.1,font,root,vp);
-        return (0..count).flat_map(|_|tracks.iter().copied()).take(12).collect();
+fn grid_areas(value:&str)->Vec<Vec<String>>{
+    use cssparser::{Parser,Token};
+    let mut parser=Parser::new(value);
+    let mut rows=Vec::new();
+    while let Ok(token)=parser.next(){
+        if let Token::QuotedString(row)=token{
+            let cells:Vec<_>=row.split_ascii_whitespace().take(12).map(|cell|if cell.chars().all(|c|c=='.'){String::new()}else{cell.to_owned()}).collect();
+            if cells.is_empty()||rows.first().is_some_and(|old:&Vec<String>|old.len()!=cells.len()){return Vec::new()}
+            rows.push(cells);
+            if rows.len()>=64{break}
+        }
     }
-    css_words(template).into_iter().take(12).filter_map(|part| {
-        if part=="auto" {Some(GridTrack::Auto)}
-        else if let Some(fr)=part.strip_suffix("fr").and_then(number) {Some(GridTrack::Fraction(fr.clamp(0.01,100.)))}
-        else {geometry::length(part,font,root,vp).map(GridTrack::Fixed)}
-    }).collect()
+    rows
+}
+fn grid_tracks(template:&str,font:f32,root:f32,vp:Viewport)->Vec<GridTrack>{
+    fn track(part:&str,font:f32,root:f32,vp:Viewport)->Option<GridTrack>{
+        let length=|value:&str|geometry::length(value,font,root,vp);
+        if matches!(part,"auto"|"min-content"|"max-content"){return Some(GridTrack::Auto)}
+        if let Some(fr)=part.strip_suffix("fr").and_then(number){return Some(GridTrack::Fraction(fr.clamp(0.,100.)))}
+        if let Some(inner)=part.strip_prefix("minmax(").and_then(|v|v.strip_suffix(')')){
+            let (min,max)=inner.split_once(',')?;
+            let min=if matches!(min.trim(),"auto"|"min-content"|"max-content"){Length::default()}else{length(min.trim())?};
+            if let Some(fr)=max.trim().strip_suffix("fr").and_then(number){return Some(GridTrack::MinFraction(min,fr.clamp(0.,100.)))}
+            return length(max.trim()).map(GridTrack::Fixed);
+        }
+        length(part).map(GridTrack::Fixed)
+    }
+    let mut result=Vec::new();
+    for part in css_words(template).into_iter().take(12){
+        if let Some((count,body))=part.strip_prefix("repeat(").and_then(|v|v.strip_suffix(')')).and_then(|v|v.split_once(',')){
+            let tracks:Vec<_>=css_words(body).into_iter().filter_map(|v|track(v,font,root,vp)).take(12).collect();
+            match count.trim(){
+                "auto-fit"|"auto-fill"=>{
+                    if let [GridTrack::MinFraction(min,fr)]=tracks.as_slice(){result.push(GridTrack::AutoRepeat(*min,*fr,count.trim()=="auto-fit"))}
+                    else if let [GridTrack::Fixed(min)]=tracks.as_slice(){result.push(GridTrack::AutoRepeat(*min,0.,count.trim()=="auto-fit"))}
+                }
+                n=>if let Ok(count)=n.parse::<usize>(){for _ in 0..count.min(12){result.extend(tracks.iter().copied());if result.len()>=12{break}}}
+            }
+        }else if let Some(track)=track(part,font,root,vp){result.push(track)}
+        if result.len()>=12{break}
+    }
+    result.truncate(12);
+    result
 }
 fn number(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
@@ -911,6 +767,56 @@ mod modern_selector_tests {
             Node::Element(el) if el.tag == tag => Some(el),
             _ => None,
         })
+    }
+
+    #[test]
+    fn selector_budget_is_distributed_across_elements() {
+        let mut css = String::from(".late{grid-area:footer}");
+        for _ in 0..MAX_SELECTOR_CHECKS_PER_ELEMENT * 2 {
+            css.push_str("*{color:red}");
+        }
+        let mut sheet = Sheet::default();
+        sheet.add(&css);
+
+        let early_doc = crate::html::parse("<div class='early'></div>");
+        let early_html = element(&early_doc.children, "html").unwrap();
+        let early_body = element(&early_html.children, "body").unwrap();
+        let early = element(&early_body.children, "div").unwrap();
+        let early_ancestors = [&early_doc, early_html, early_body];
+        for _ in 0..40_000 {
+            sheet.apply(early, &early_ancestors, &mut Style::default());
+        }
+
+        let late_doc = crate::html::parse("<div class='late'></div>");
+        let late_html = element(&late_doc.children, "html").unwrap();
+        let late_body = element(&late_html.children, "body").unwrap();
+        let late = element(&late_body.children, "div").unwrap();
+        let late_ancestors = [&late_doc, late_html, late_body];
+        let mut late_style = Style::default();
+        sheet.apply(late, &late_ancestors, &mut late_style);
+
+        assert_eq!(late_style.grid_area.as_deref(), Some("footer"));
+        assert!(sheet.checks < MAX_SELECTOR_CHECKS);
+    }
+
+    #[test]
+    fn relational_selectors_and_nested_rules(){
+        let doc=crate::html::parse("<main><div class='card'><p class='active'>one</p><span></span><p class='active'>two</p></div></main>");
+        let html=element(&doc.children,"html").unwrap();
+        let body=element(&html.children,"body").unwrap();
+        let main=element(&body.children,"main").unwrap();
+        let card=element(&main.children,"div").unwrap();
+        let paragraphs:Vec<_>=card.children.iter().filter_map(|node|match node{Node::Element(e) if e.tag=="p"=>Some(e),_=>None}).collect();
+        let ancestors=[&doc,html,body,main,card];
+        let rule=Rule::new(".card:has(> span) > p:nth-child(2 of .active)",&[("color".into(),"blue".into(),false)]).unwrap();
+        assert!(!rule.matches(paragraphs[0],&ancestors));
+        assert!(rule.matches(paragraphs[1],&ancestors));
+        let mut sheet=Sheet::default();
+        sheet.add(".card { & > p { color: red; } } p, p::before { background-color: blue; }");
+        let mut style=Style::default();
+        sheet.apply(paragraphs[0],&ancestors,&mut style);
+        assert_eq!(style.fg,color("red"));
+        assert_eq!(style.bg,color("blue"));
     }
 
     #[test]

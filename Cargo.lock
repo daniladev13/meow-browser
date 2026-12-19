@@ -4,23 +4,30 @@ version = 4
 
 [[package]]
 name = "MeowBrowser"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cookie",
  "csscolorparser",
+ "cssparser",
  "dirs",
+ "dom_query",
  "eframe",
  "egui",
  "encoding_rs",
+ "getrandom 0.4.4",
  "gtk",
+ "html5ever",
  "httpdate",
  "image",
  "libc",
+ "precomputed-hash",
  "resvg",
  "rquickjs",
  "rustls",
+ "selectors",
  "serde",
  "serde_json",
+ "sha2",
  "tao",
  "ureq",
  "url",

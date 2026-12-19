@@ -145,7 +145,13 @@ impl Job {
         let mut network_requests = 0usize;
         let mut network_bytes = 0usize;
         let mut timer: Option<Instant> = None;
-        let mut deadline = Instant::now() + Duration::from_secs(3);
+        let initial_timeout = if super::remote(&self.url) {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(3)
+        };
+        let mut request_timeout = initial_timeout;
+        let mut deadline = Instant::now() + request_timeout;
         // Include both response-header and meta CSP policies for the trusted
         // network bridge. The worker receives the same effective policy set.
         let network_csp = {
@@ -184,6 +190,7 @@ impl Job {
             csp: self.source.csp.clone(),
             cookies: crate::net::cookies::visible_for(&self.url),
             http_only_cookies: crate::net::cookies::http_only_names_for(&self.url),
+            color_scheme: self.source.color_scheme,
         };
         let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;
         requests.send((route, START, body)).map_err(|_| FAIL)?;
@@ -208,7 +215,8 @@ impl Job {
                         self.ticks.fetch_add(1, Ordering::Relaxed);
                     }
                     pending = true;
-                    deadline = Instant::now() + Duration::from_secs(3);
+                    request_timeout = Duration::from_secs(3);
+                    deadline = Instant::now() + request_timeout;
                 }
             }
             let wait = if pending {
@@ -224,7 +232,10 @@ impl Job {
             match self.input.recv_timeout(wait) {
                 Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) if pending => {
-                    return Err("Процесс JS не ответил за 3 секунды".into());
+                    return Err(format!(
+                        "Процесс JS не ответил за {} секунд",
+                        request_timeout.as_secs()
+                    ));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if guard.0.try_wait().map_err(|_| FAIL)?.is_some() {
@@ -267,7 +278,7 @@ impl Job {
                         serde_json::from_slice(&packet.body[4..]).map_err(|_| "Ошибочный DOM")?;
                     let mut nodes = 0;
                     snapshot.root.visit(&mut |_| nodes += 1);
-                    if nodes > 5000
+                    if nodes > super::MAX_DOM_ELEMENTS
                         || snapshot.logs.len() > 32
                         || snapshot.requests.len() > 4
                         || snapshot.cookie_writes.len() > 32

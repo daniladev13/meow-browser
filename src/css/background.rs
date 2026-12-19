@@ -179,7 +179,8 @@ pub fn parse(shorthand:Option<&str>,images:Option<&str>,sizes:Option<&str>,posit
                 else if pos_value(token,font,root,vp).is_some(){horizontal.push(token);}
             }
             for token in after.drain(..){
-                if let Some(r)=repeat(token){repetitions=Some(r)}
+                if let Some(img)=image(token,current){result=Some(layer(img))}
+                else if let Some(r)=repeat(token){repetitions=Some(r)}
                 else if token=="fixed"{fixed=true}
                 else if let Some(c)=color(token){background.color=Some(c)}
                 else if size_words.len()<2{size_words.push(token);}
@@ -214,6 +215,13 @@ pub fn parse(shorthand:Option<&str>,images:Option<&str>,sizes:Option<&str>,posit
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shorthand_image_after_size_keeps_url_and_size(){
+        let background=parse(Some(r#"no-repeat center/auto 36px url("https://example.org/logo.svg"),linear-gradient(transparent,transparent)"#),None,None,None,None,None,Color32::BLACK,16.,16.,Viewport::default());
+        assert_eq!(background.layers.len(),2);
+        assert!(matches!(&background.layers[0].image,Image::Url(url) if url=="https://example.org/logo.svg"));
+        assert!(matches!(background.layers[0].size,Size::Dimensions(None,Some(value)) if value.px==36.));
+    }
     #[test]
     fn layers_and_relative_urls_keep_their_values(){
         let css=absolute_urls("url(../Logo.SVG) center / contain no-repeat #fff","https://example.org/css/style.css");

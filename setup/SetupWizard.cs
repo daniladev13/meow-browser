@@ -1,18 +1,37 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 internal static class MeowBrowserSetup
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length > 0 && args[0] == "--meow-update")
+        {
+            try
+            {
+                int processId;
+                if (args.Length != 3 || !Int32.TryParse(args[1], out processId) || processId <= 0)
+                    throw new ArgumentException("Invalid update process arguments.");
+                ApplyUpdate(processId, args[2]);
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(error.Message, "Meow Browser update failed",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            return;
+        }
 
         InstallerOptions previous = null;
         InstallerOptions options;
@@ -43,6 +62,182 @@ internal static class MeowBrowserSetup
 
         using (CompleteForm complete = new CompleteForm(options))
             complete.ShowDialog();
+    }
+
+    private static void ApplyUpdate(int processId, string expectedBrowserPath)
+    {
+        string browserPath = Path.GetFullPath(expectedBrowserPath);
+        string installPath = Path.GetDirectoryName(browserPath);
+        bool browserStopped = false;
+        string staging = null;
+        List<string> installed = new List<string>();
+        string[] files =
+        {
+            "MeowBrowser.exe",
+            "MeowEngine.exe",
+            "MeowJsWorker.exe",
+            "MeowBrowser.ico",
+            "License.txt"
+        };
+
+        if (!String.Equals(Path.GetFileName(browserPath), "MeowBrowser.exe",
+            StringComparison.OrdinalIgnoreCase) || !File.Exists(browserPath))
+            throw new InvalidOperationException("The running Meow Browser installation could not be located.");
+
+        try
+        {
+            using (Process browser = Process.GetProcessById(processId))
+            {
+                string actualPath = Path.GetFullPath(browser.MainModule.FileName);
+                if (!String.Equals(actualPath, browserPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The update process does not match the running browser.");
+                if (!browser.WaitForExit(120000))
+                    throw new TimeoutException("Meow Browser did not close in time to install the update.");
+                browserStopped = true;
+            }
+            WaitForOtherInstances(browserPath, processId);
+
+            staging = Path.Combine(installPath, ".meow-update-" + Guid.NewGuid().ToString("N"));
+            string payload = Path.Combine(staging, "payload");
+            string backup = Path.Combine(staging, "backup");
+            Directory.CreateDirectory(payload);
+            Directory.CreateDirectory(backup);
+            foreach (string name in files)
+                CopyResource(name, Path.Combine(payload, name));
+
+            foreach (string name in files)
+            {
+                string destination = Path.Combine(installPath, name);
+                string stagedFile = Path.Combine(payload, name);
+                string backupFile = Path.Combine(backup, name);
+                if (File.Exists(destination))
+                    File.Move(destination, backupFile);
+                File.Move(stagedFile, destination);
+                installed.Add(name);
+            }
+
+            StartBrowser(browserPath, installPath, "--meow-update-complete");
+            try
+            {
+                Directory.Delete(staging, true);
+            }
+            catch (Exception cleanupError)
+            {
+                MessageBox.Show("The update succeeded, but temporary files could not be removed: " +
+                    cleanupError.Message, "Meow Browser update", MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception error)
+        {
+            string rollbackError = null;
+            if (staging != null && Directory.Exists(staging))
+            {
+                try
+                {
+                    string backup = Path.Combine(staging, "backup");
+                    for (int i = files.Length - 1; i >= 0; i--)
+                    {
+                        string name = files[i];
+                        string destination = Path.Combine(installPath, name);
+                        string backupFile = Path.Combine(backup, name);
+                        if (File.Exists(backupFile))
+                        {
+                            if (File.Exists(destination))
+                                File.Delete(destination);
+                            File.Move(backupFile, destination);
+                        }
+                        else if (installed.Contains(name) && File.Exists(destination))
+                            File.Delete(destination);
+                    }
+                    Directory.Delete(staging, true);
+                }
+                catch (Exception recoveryError)
+                {
+                    rollbackError = recoveryError.Message;
+                }
+            }
+
+            if (browserStopped && File.Exists(browserPath) && rollbackError == null)
+            {
+                try
+                {
+                    StartBrowser(browserPath, installPath, "--meow-update-failed");
+                }
+                catch (Exception restartError)
+                {
+                    rollbackError = "Could not restart the restored browser: " + restartError.Message;
+                }
+            }
+
+            string message = error.Message;
+            if (rollbackError != null)
+                message += Environment.NewLine + Environment.NewLine +
+                    "Recovery also failed: " + rollbackError;
+            MessageBox.Show(message, "Meow Browser update failed",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private static void StartBrowser(string browserPath, string installPath, string argument)
+    {
+        ProcessStartInfo start = new ProcessStartInfo
+        {
+            FileName = browserPath,
+            WorkingDirectory = installPath,
+            Arguments = argument,
+            UseShellExecute = true
+        };
+        Process.Start(start);
+    }
+
+    private static void WaitForOtherInstances(string browserPath, int parentProcessId)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(120);
+        while (true)
+        {
+            bool found = false;
+            foreach (Process process in Process.GetProcessesByName("MeowBrowser"))
+            {
+                using (process)
+                {
+                    if (process.Id == parentProcessId)
+                        continue;
+                    string runningPath;
+                    try
+                    {
+                        runningPath = Path.GetFullPath(process.MainModule.FileName);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        continue;
+                    }
+                    catch (Exception error)
+                    {
+                        throw new InvalidOperationException(
+                            "Could not verify another Meow Browser process before updating.", error);
+                    }
+                    if (String.Equals(runningPath, browserPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found)
+                return;
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException(
+                    "Close other Meow Browser windows to finish installing the update.");
+            Thread.Sleep(500);
+        }
+    }
+
+    private static void CopyResource(string name, string destination)
+    {
+        using (Stream input = InstallerResources.Open(name))
+        using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write))
+            input.CopyTo(output);
     }
 }
 

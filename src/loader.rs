@@ -54,6 +54,29 @@ impl Pool {
         Self { tx, rx }
     }
 }
+/// Immediate HTML refresh uses the document's base URL and the same navigation
+/// policy as hyperlinks. Noscript redirects are only active when there
+/// are no executable page scripts. Template content remains inert.
+fn immediate_refresh(html:&str,address:&str)->Option<String>{
+    fn target(el:&crate::html::Element,allow_noscript:bool)->Option<&str>{
+        if el.tag=="template"||el.tag=="noscript"&&!allow_noscript{return None}
+        if el.tag=="meta" && el.attr("http-equiv").is_some_and(|v|v.trim().eq_ignore_ascii_case("refresh")){
+            let (delay,rest)=el.attr("content")?.split_once(';')?;
+            if delay.trim().parse::<f64>().ok()?!=0.{return None}
+            let (name,url)=rest.split_once('=')?;
+            if name.trim().eq_ignore_ascii_case("url"){return Some(url.trim().trim_matches(['\'','"']))}
+        }
+        el.children.iter().find_map(|node|if let crate::html::Node::Element(child)=node{target(child,allow_noscript)}else{None})
+    }
+    if !html.to_ascii_lowercase().contains("refresh"){return None}
+    let dom=crate::html::parse(html);
+    let mut scripts=false;
+    dom.visit_active(&mut |el|if el.tag=="script"&&matches!(el.attr("type").unwrap_or("").trim()," "|"text/javascript"|"application/javascript"|"module"|""){scripts=true;});
+    let allow_noscript=!scripts||!crate::javascript::enabled(address)||html.len()>2*1024*1024;
+    let url=crate::net::resolve(&crate::html::document_base(&dom,address),target(&dom,allow_noscript)?)?;
+    (url!=address).then_some(url)
+}
+
 impl Job {
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
@@ -69,12 +92,23 @@ impl Job {
             return;
         }
         let start = Instant::now();
-        let res = match net::fetch(&self.url, None, 5 * 1024 * 1024, self.refresh) {
-            Ok(r) => r,
-            Err(e) => {
-                send(Output::Failed(e));
-                return;
+        let mut request=self.url.clone();
+        let mut visited=std::collections::HashSet::new();
+        let res=loop{
+            if self.stopped(){return}
+            visited.insert(request.clone());
+            let response=match net::fetch(&request,None,5*1024*1024,self.refresh){
+                Ok(response)=>response,
+                Err(error)=>{send(Output::Failed(error));return}
+            };
+            if visited.len()<6 && response.mime.starts_with("text/html") && response.status<400
+                && let Some(target)=immediate_refresh(&response.text(),&response.url)
+                && !visited.contains(&target)
+            {
+                request=target;
+                continue;
             }
+            break response;
         };
         if self.stopped() {
             return;
@@ -155,6 +189,9 @@ impl Job {
                 }
             }
         });
+        if html.to_ascii_lowercase().contains("<video")||html.to_ascii_lowercase().contains("<audio")||source.is_some(){
+            page.media_csp=crate::javascript::policies_for(&crate::html::parse(&html),&res.csp);
+        }
         if let Some(mut js) = source {
             if crate::javascript::remote(&res.url)&&!page.blocks.is_empty(){send(Output::Preview(page.clone(),start.elapsed().as_millis()));}
             let (has_inline, inline_allowed) =
@@ -179,8 +216,8 @@ impl Job {
             });
             let mut script_bytes = 0usize;
             for (url, element) in script_urls {
-                if self.stopped() || start.elapsed().as_secs() > 20 || script_bytes >= 3 * 1024 * 1024 { break; }
-                if let Ok(resource) = net::fetch_resource(&url, &res.url, 1024 * 1024, self.refresh) {
+                if self.stopped() || start.elapsed().as_secs() > 20 || script_bytes >= 6 * 1024 * 1024 { break; }
+                if let Ok(resource) = net::fetch_resource(&url, &res.url, 3 * 1024 * 1024, self.refresh) {
                     // Re-check CSP against the final redirect target before any code can run.
                     if !crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &resource.url, &element) {
                         skipped += 1;
@@ -196,7 +233,7 @@ impl Job {
                     // just because the server mislabeled it as text/*.
                     if (200..300).contains(&resource.status) && executable_mime {
                         let code = resource.text();
-                        if script_bytes + code.len() <= 3 * 1024 * 1024 {
+                        if script_bytes + code.len() <= 6 * 1024 * 1024 {
                             script_bytes += code.len();
                             js.scripts.insert(url, code);
                             hits += usize::from(resource.cached);
@@ -239,7 +276,7 @@ impl Job {
             match net::fetch_resource(&url, &res.url, 6 * 1024 * 1024, self.refresh) {
                 Ok(resource) => {
                     hits += usize::from(resource.cached);
-                    if !["png", "jpeg", "jpg", "webp", "gif", "svg"].iter().any(|format| resource.mime.contains(format)) {
+                    if !["png", "jpeg", "jpg", "webp", "gif", "svg", "icon", "ico"].iter().any(|format| resource.mime.contains(format)) {
                         skipped += 1;
                         continue;
                     }
@@ -265,6 +302,15 @@ mod tests {
         io::{BufRead, BufReader, Cursor, Write},
         net::TcpListener,
     };
+    #[test]
+    fn follows_immediate_html_refresh_and_ignores_template(){
+        let html="<template><meta http-equiv=refresh content='0;url=/wrong'></template><noscript><meta http-equiv=refresh content='0; URL=/next?q=cat'></noscript>";
+        assert_eq!(immediate_refresh(html,"https://example.org/start").as_deref(),Some("https://example.org/next?q=cat"));
+        assert!(immediate_refresh("<meta http-equiv=refresh content='0;url=javascript:alert(1)'>","https://example.org/").is_none());
+        assert!(immediate_refresh("<meta http-equiv=refresh content='5;url=/next'>","https://example.org/").is_none());
+        assert!(immediate_refresh("<script>location.replace('/next')</script><noscript><meta http-equiv=refresh content='0;url=/disabled'></noscript>","https://example.org/").is_none());
+    }
+
     #[test]
     fn scripts_and_resources_have_bounded_native_budgets() {
         assert!(2 * 1024 * 1024 > 512 * 1024);

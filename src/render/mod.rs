@@ -21,11 +21,13 @@ pub enum Kind {
         alt: String,
     },
     Svg(SvgImage),
+    Media { source: Option<String>, poster: Option<String>, video: bool },
     Group(Vec<Block>),
     Form {
         action: String,
         fields: Vec<Field>,
         buttons: Vec<SubmitButton>,
+        rows: Vec<FormRow>,
         can_submit: bool,
     },
 }
@@ -59,6 +61,12 @@ pub enum FieldControl {
     Checkbox,
     Radio,
 }
+#[derive(Debug, Clone, Default)]
+pub struct FormRow {
+    pub style: Style,
+    pub fields: std::ops::Range<usize>,
+    pub buttons: std::ops::Range<usize>,
+}
 #[derive(Debug, Clone)]
 pub struct SubmitButton {
     pub key: String,
@@ -74,7 +82,9 @@ pub struct Field {
     pub required: bool,
     pub control: FieldControl,
     pub checked: bool,
+    pub edited: bool,
     pub width: f32,
+    pub style: Style,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Block {
@@ -95,6 +105,7 @@ impl Block {
 #[derive(Debug, Clone, Default)]
 pub struct Page {
     pub scripts_blocked: bool,
+    pub media_csp: Vec<String>,
     pub style_input: Option<std::sync::Arc<layout::StyleInput>>,
     pub viewport: crate::css::Viewport,
     /// Canvas background inherited from the root element (CSS paints it across the viewport).

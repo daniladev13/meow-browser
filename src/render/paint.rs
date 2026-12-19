@@ -3,73 +3,146 @@ use crate::css::{DisplayMode, FlexDirection, GridTrack, Overflow, Position};
 use egui::{self, Color32, RichText, TextureHandle};
 use std::collections::HashMap;
 
-fn flex_rows(kids: &[Block], available: f32, gap: f32, wrap: bool) -> Vec<(Vec<usize>,Vec<f32>)> {
-    if kids.is_empty(){return Vec::new();}
-    let available = available.max(1.);
-    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut used = 0.;
-    for (index, kid) in kids.iter().enumerate() {
-        let basis = kid.style.flex_basis
-            .map(|v| v.resolve(available))
-            .or_else(|| kid.style.box_model.width.map(|v| v.resolve(available)))
-            .unwrap_or(if kid.style.flex_grow > 0. { 0. } else { 160. })
-            .clamp(0., available);
-        let needed = basis + if rows.last().is_some_and(|r|!r.is_empty()){gap}else{0.};
-        if wrap && !rows.last().is_some_and(Vec::is_empty) && used + needed > available {
-            rows.push(Vec::new());
-            used = 0.;
+fn intrinsic_width(ui:&egui::Ui,block:&Block,available:f32,depth:usize)->f32{
+    if depth>24{return 0.}
+    let style=&block.style;
+    if let Some(width)=style.box_model.width{return width.resolve(available).max(0.)}
+    let content=match &block.kind{
+        Kind::Text=>{
+            let mut job=egui::text::LayoutJob::default();
+            for run in &block.runs{rich_run(run).append_to(&mut job,ui.style(),egui::FontSelection::Default,egui::Align::Center);}
+            ui.fonts_mut(|fonts|fonts.layout_job(job).size().x)
         }
+        Kind::Group(children)=>{
+            let widths=children.iter().map(|kid|intrinsic_width(ui,kid,available,depth+1));
+            if style.display==DisplayMode::Flex&&style.flex_direction==FlexDirection::Row{widths.sum::<f32>()+style.gap*children.len().saturating_sub(1) as f32}
+            else{widths.fold(0.,f32::max)}
+        }
+        Kind::Svg(svg)=>svg.width,
+        Kind::Button{label,..}=>ui.fonts_mut(|fonts|fonts.layout_no_wrap(label.clone(),egui::FontId::proportional(style.size.unwrap_or(14.)),Color32::BLACK).size().x)+20.,
+        Kind::Image{..}=>style.width.unwrap_or(160.),
+        Kind::Media{video,..}=>style.width.unwrap_or(if *video{320.}else{240.}),
+        Kind::Form{fields,buttons,..}=>fields.iter().filter(|field|!field.hidden).map(|field|field.width.max(60.)).sum::<f32>()+80.*buttons.len() as f32,
+        _=>0.,
+    };
+    let metrics=crate::css::geometry::box_metrics(style,available);
+    let extra=metrics.padding[1]+metrics.padding[3]+metrics.margin[1]+metrics.margin[3]+metrics.border[1]+metrics.border[3];
+    (content+extra).max(0.)
+}
 
-        used += basis + if rows.last().is_some_and(|r|!r.is_empty()){gap}else{0.};
+fn flex_rows(kids:&[Block],available:f32,gap:f32,wrap:bool,mut intrinsic:impl FnMut(&Block)->f32)->Vec<(Vec<usize>,Vec<f32>)>{
+    if kids.is_empty(){return Vec::new()}
+    let available=available.max(1.);
+    let bases:Vec<f32>=kids.iter().map(|kid|kid.style.flex_basis
+        .or(kid.style.box_model.width).map(|v|v.resolve(available))
+        .unwrap_or_else(||intrinsic(kid)).clamp(0.,8192.)).collect();
+    let mut rows:Vec<Vec<usize>>=vec![Vec::new()];
+    let mut used=0.;
+    for (index,&basis) in bases.iter().enumerate(){
+        let needed=basis+if rows.last().is_some_and(|r|!r.is_empty()){gap}else{0.};
+        if wrap&&!rows.last().is_some_and(Vec::is_empty)&&used+needed>available{
+            rows.push(Vec::new());used=0.;
+        }
+        used+=basis+if rows.last().is_some_and(|r|!r.is_empty()){gap}else{0.};
         rows.last_mut().expect("flex row exists").push(index);
     }
-    let mut output = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut widths: Vec<f32> = row.iter().map(|&i| {
-            kids[i].style.flex_basis
-                .map(|v|v.resolve(available))
-                .or_else(||kids[i].style.box_model.width.map(|v|v.resolve(available)))
-                .unwrap_or(if kids[i].style.flex_grow>0.{0.}else{160.})
-                .clamp(0.,available)
-        }).collect();
-        let gaps=gap*(widths.len().saturating_sub(1) as f32);
-        let free=available-widths.iter().sum::<f32>()-gaps;
-        if free>0. {
-            let total: f32=row.iter().map(|&i|kids[i].style.flex_grow).sum();
-            if total>0. {for (width,&i) in widths.iter_mut().zip(&row){*width+=free*kids[i].style.flex_grow/total;}}
-        } else if free<0. {
-            let total: f32=row.iter().zip(&widths).map(|(&i,&w)|kids[i].style.flex_shrink*w).sum();
-            if total>0. {for (width,&i) in widths.iter_mut().zip(&row){let basis=*width;*width=(basis+free*kids[i].style.flex_shrink*basis/total).max(0.);}}
+    let mut output=Vec::with_capacity(rows.len());
+    for row in rows{
+        let mut widths:Vec<f32>=row.iter().map(|&i|bases[i]).collect();
+        let room=available-gap*widths.len().saturating_sub(1) as f32;
+        let mut frozen=vec![false;row.len()];
+        let growing=room>=widths.iter().sum::<f32>();
+        for _ in 0..row.len(){
+            let free=room-widths.iter().sum::<f32>();
+            let factors:Vec<f32>=row.iter().enumerate().map(|(j,&i)|if frozen[j]{0.}else if growing{kids[i].style.flex_grow}else{kids[i].style.flex_shrink*bases[i]}).collect();
+            let total=factors.iter().sum::<f32>();
+            if total<=0.{break}
+            let mut clamped=false;
+            for (j,&i) in row.iter().enumerate(){
+                if frozen[j]{continue}
+                let model=&kids[i].style.box_model;
+                let min=model.min_width.map(|v|v.resolve(available)).unwrap_or(0.).max(0.);
+                let max=model.max_width.map(|v|v.resolve(available)).unwrap_or(8192.).max(min);
+                let next=widths[j]+free*factors[j]/total;
+                let limit=next.clamp(min,max);
+                if (next-limit).abs()>0.01{frozen[j]=true;clamped=true;widths[j]=limit}
+            }
+            if !clamped{
+                for (width,factor) in widths.iter_mut().zip(factors){*width=(*width+free*factor/total).max(0.)}
+                break
+            }
         }
         output.push((row,widths));
     }
     output
 }
 
-fn grid_widths(style: &Style, available: f32) -> Vec<f32> {
-    let tracks: Vec<GridTrack> = if style.grid_columns.is_empty() {
-        vec![GridTrack::Fraction(1.)]
-    } else { style.grid_columns.iter().copied().take(12).collect() };
-    let track_count=tracks.len();
-    let tracks=&tracks[..track_count];
-    let gap=style.gap*(track_count.saturating_sub(1) as f32);
-    let mut widths=vec![0.;track_count];
-    let mut fractions=0.;
-    let mut autos=0;
-    for (i,track) in tracks.iter().enumerate() {
-        match track {
-            GridTrack::Fixed(v)=>widths[i]=v.resolve(available).clamp(0.,available),
-            GridTrack::Fraction(v)=>fractions+=v,
-            GridTrack::Auto=>autos+=1,
+fn grid_widths(style:&Style,available:f32,items:usize)->Vec<f32>{
+    let mut tracks=Vec::new();
+    for track in style.grid_columns.iter().copied(){
+        if let GridTrack::AutoRepeat(min,fr,fit)=track{
+            let min_size=min.resolve(available).max(1.);
+            let count=((available+style.gap)/(min_size+style.gap)).floor().clamp(1.,12.) as usize;
+            let count=if fit{count.min(items.max(1))}else{count};
+            tracks.extend(std::iter::repeat_n(if fr>0.{GridTrack::MinFraction(min,fr)}else{GridTrack::Fixed(min)},count));
+        }else{tracks.push(track)}
+        if tracks.len()>=12{break}
+    }
+    tracks.truncate(12);
+    if tracks.is_empty(){tracks.push(GridTrack::Fraction(1.))}
+    if let Some(row)=style.grid_areas.first(){tracks.resize(tracks.len().max(row.len()),GridTrack::Fraction(1.));}
+    let mut widths=vec![0.;tracks.len()];
+    let mut flexible=vec![0.;tracks.len()];
+    let has_fraction=tracks.iter().any(|t|matches!(t,GridTrack::Fraction(v)|GridTrack::MinFraction(_,v) if *v>0.));
+    for (i,track) in tracks.iter().enumerate(){
+        match track{
+            GridTrack::Fixed(v)=>widths[i]=v.resolve(available).max(0.),
+            GridTrack::Fraction(fr)=>flexible[i]=*fr,
+            GridTrack::MinFraction(min,fr)=>{widths[i]=min.resolve(available).max(0.);flexible[i]=*fr;},
+            GridTrack::Auto if !has_fraction=>flexible[i]=1.,
+            _=>{}
         }
     }
-    let rest=(available-gap-widths.iter().sum::<f32>()).max(0.);
-    let auto_width=if autos>0&&fractions==0.{rest/autos as f32}else{0.};
-    let fr_width=if fractions>0.{(rest-auto_width*autos as f32)/fractions}else{0.};
-    for (i,track) in tracks.iter().enumerate() {
-        widths[i]=match track {GridTrack::Auto=>auto_width,GridTrack::Fraction(fr)=>fr_width*fr,_=>widths[i]};
+    let mut room=(available-style.gap*tracks.len().saturating_sub(1) as f32).max(0.);
+    for (width,fr) in widths.iter().zip(&flexible){if *fr==0.{room-=width}}
+    // Freeze flexible tracks whose minimum exceeds their fraction of the space.
+    for _ in 0..tracks.len(){
+        let total=flexible.iter().sum::<f32>();
+        if total<=0.{break}
+        let unit=room.max(0.)/total.max(1.);
+        let mut froze=false;
+        for (width,fr) in widths.iter().zip(&mut flexible){
+            if *fr>0.&&*width>unit**fr{room-=width;*fr=0.;froze=true}
+        }
+        if !froze{for (width,fr) in widths.iter_mut().zip(&flexible){if *fr>0.{*width=unit**fr}}break}
     }
     widths
+}
+
+/// Place explicitly named grid items in their template cells. Unnamed items
+/// fill remaining cells in source order. A wide item occupies its full span.
+fn grid_rows(style:&Style,kids:&[Block],columns:usize)->Vec<Vec<(usize,usize,usize)>>{
+    let mut occupied=vec![vec![false;columns];style.grid_areas.len().max(1)];
+    let mut rows=vec![Vec::new();occupied.len()];
+    let mut automatic=Vec::new();
+    for (index,kid) in kids.iter().enumerate(){
+        let area=kid.style.grid_area.as_deref();
+        let location=area.and_then(|name|style.grid_areas.iter().enumerate().find_map(|(r,row)|row.iter().position(|cell|cell==name).map(|c|(r,c))));
+        if let Some((r,c))=location.filter(|&(r,c)|r<occupied.len()&&c<columns&&!occupied[r][c]){
+            let span=style.grid_areas[r][c..].iter().take_while(|cell|Some(cell.as_str())==area).count().min(columns-c);
+            for (row,template) in occupied.iter_mut().zip(&style.grid_areas).skip(r){
+                for (slot,name) in row.iter_mut().zip(template){if Some(name.as_str())==area{*slot=true}}
+            }
+            rows[r].push((index,c,span.max(1)));
+        }else{automatic.push(index);}
+    }
+    for index in automatic{
+        let next=occupied.iter().enumerate().find_map(|(r,row)|row.iter().position(|used|!*used).map(|c|(r,c)));
+        let (r,c)=next.unwrap_or_else(||{occupied.push(vec![false;columns]);rows.push(Vec::new());(rows.len()-1,0)});
+        occupied[r][c]=true;rows[r].push((index,c,1));
+    }
+    for row in &mut rows{row.sort_by_key(|&(_,c,_)|c);}
+    rows
 }
 
 fn draw_border(ui: &egui::Ui, rect: egui::Rect, style: &Style) {
@@ -222,6 +295,28 @@ fn rich_run(run:&Run)->RichText{
     text
 }
 
+fn run_wrap_mode(white_space: crate::css::WhiteSpace) -> egui::TextWrapMode {
+    if white_space.wraps() {
+        egui::TextWrapMode::Wrap
+    } else {
+        egui::TextWrapMode::Extend
+    }
+}
+
+fn wraps_runs(runs: &[Run]) -> bool {
+    runs.iter().any(|run| run.style.white_space.wraps())
+}
+
+fn flex_cross_axis(align_items: i8) -> (egui::Align, bool) {
+    match align_items {
+        1 => (egui::Align::Center, false),
+        2 => (egui::Align::Max, false),
+        3 => (egui::Align::Min, true),
+        4 => (egui::Align::Min, false),
+        _ => (egui::Align::Min, true),
+    }
+}
+
 pub struct View<'a> {
     pub textures: &'a HashMap<String, TextureHandle>,
     pub query: &'a str,
@@ -229,6 +324,7 @@ pub struct View<'a> {
     pub event: Option<u32>,
     pub interactive: bool,
     pub clicked: Option<String>,
+    pub media: Option<(String,bool)>,
     pub matches: usize,
     pub selected: usize,
     pub seek: bool,
@@ -236,7 +332,8 @@ pub struct View<'a> {
 impl View<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui, page: &mut Page) {
         let vp=ui.ctx().viewport_rect().size();
-        super::layout::reflow(page,crate::css::Viewport::new(vp.x,vp.y));
+        let viewport=crate::css::Viewport::new(vp.x,vp.y).with_color_scheme(page.viewport.color_scheme);
+        super::layout::reflow(page,viewport);
         if let Some(background) = page.canvas_bg {
             ui.painter().rect_filled(ui.clip_rect(), 0., background);
         }
@@ -245,7 +342,7 @@ impl View<'_> {
             for shape in background_shapes(rect,&page.canvas_background,self.textures,ui.ctx().viewport_rect()){ui.painter().add(shape);}
         }
         ui.spacing_mut().item_spacing.y = 0.;
-        self.draw(ui, &mut page.blocks)
+        self.draw(ui, &mut page.blocks);
     }
     fn draw(&mut self, ui: &mut egui::Ui, blocks: &mut [Block]) {
         let containing_block = ui.available_rect_before_wrap();
@@ -300,7 +397,7 @@ impl View<'_> {
                         let [top,right,bottom,left]=m.padding;
                         let [bt,br,bb,bl]=m.border;
                         ui.add_space(m.margin[0]);
-                        ui.horizontal(|ui|{
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),0.),egui::Layout::left_to_right(egui::Align::Min),|ui|{
                             ui.spacing_mut().item_spacing.x=0.;
                             ui.add_space(m.margin[3]);
                             let mut background_slot=None;
@@ -311,7 +408,7 @@ impl View<'_> {
                                     let spacing=ui.spacing().item_spacing;
                                     ui.spacing_mut().item_spacing=egui::Vec2::ZERO;
                                     ui.add_space(top+bt);
-                                    ui.horizontal(|ui|{
+                                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),0.),egui::Layout::left_to_right(egui::Align::Min),|ui|{
                                     ui.add_space(left+bl);
                                     let width=m.content_width.min(ui.available_width()).max(1.);
                                     ui.allocate_ui_with_layout(egui::vec2(width,m.min_height),egui::Layout::top_down(egui::Align::Min),|ui|{
@@ -321,13 +418,15 @@ impl View<'_> {
                                     let mut draw_children=|ui:&mut egui::Ui| {
                                         if s.display==DisplayMode::Flex && s.flex_direction==FlexDirection::Column {
                                             let count=kids.len();
+                                            let (align,stretch)=flex_cross_axis(s.align_items);
                                             for (index,kid) in kids.iter_mut().enumerate() {
-                                                let align=match s.align_items {1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
-                                                ui.allocate_ui_with_layout(egui::vec2(width,0.),egui::Layout::top_down(align),|cell| self.draw(cell,std::slice::from_mut(kid)));
+                                                let layout=egui::Layout::top_down(align).with_cross_justify(stretch);
+                                                ui.allocate_ui_with_layout(egui::vec2(width,0.),layout,|cell| self.draw(cell,std::slice::from_mut(kid)));
                                                 if index+1<count{ui.add_space(s.gap);}
                                             }
                                         } else if s.display==DisplayMode::Flex {
-                                            let rows=flex_rows(kids,width,s.gap,s.flex_wrap);
+                                            let rows=flex_rows(kids,width,s.gap,s.flex_wrap,|kid|intrinsic_width(ui,kid,width,0));
+                                            let (align,stretch)=flex_cross_axis(s.align_items);
                                             for (row_index,(indices,widths)) in rows.iter().enumerate() {
                                                 let start=widths.iter().map(|w|w+s.gap).sum::<f32>()-s.gap;
                                                 let spare=(width-start).max(0.);
@@ -338,7 +437,11 @@ impl View<'_> {
                                                     5 if !widths.is_empty()=>{let space=spare/(widths.len()+1) as f32;between+=space;space},_=>0.
                                                 };
                                                 ui.push_id(row_index,|ui|{
-                                                    ui.horizontal(|ui|{
+                                                    let row_height=if rows.len()==1{m.fixed_height.unwrap_or(0.)}else{0.};
+                                                    let cross_stretch=stretch&&rows.len()==1&&m.fixed_height.is_some();
+                                                    let layout=egui::Layout::left_to_right(align)
+                                                        .with_cross_justify(cross_stretch);
+                                                    ui.allocate_ui_with_layout(egui::vec2(width,row_height),layout,|ui|{
                                                         ui.add_space(lead);
                                                         for (item_index,(&child_index,&w)) in indices.iter().zip(widths).enumerate() {
                                                             if item_index>0 {ui.add_space(between);}
@@ -349,15 +452,21 @@ impl View<'_> {
                                                 ui.add_space(s.gap);
                                             }
                                         } else if s.display==DisplayMode::Grid {
-                                            let widths=grid_widths(s,width);
+                                            let widths=grid_widths(s,width,kids.len());
                                             let cols=widths.len().max(1);
-                                            for (row_index,row) in kids.chunks_mut(cols).enumerate() {
-                                                let row_len=row.len();
+                                            let rows=grid_rows(s,kids,cols);
+                                            for (row_index,row) in rows.iter().enumerate(){
+                                                if row.is_empty(){continue}
                                                 ui.push_id(row_index,|ui|{
-                                                    ui.horizontal(|ui|{
-                                                        for (cell_index,(kid,w)) in row.iter_mut().zip(widths.iter()).enumerate() {
-                                                            ui.allocate_ui_with_layout(egui::vec2((*w).max(1.),0.),egui::Layout::top_down(egui::Align::Min),|cell_ui|self.draw(cell_ui,std::slice::from_mut(kid)));
-                                                            if cell_index+1<row_len{ui.add_space(s.gap);}
+                                                    ui.allocate_ui_with_layout(egui::vec2(width,0.),egui::Layout::left_to_right(egui::Align::Min),|ui|{
+                                                        let mut cursor=0;
+                                                        for &(index,column,span) in row{
+                                                            if column>cursor{
+                                                                ui.add_space(widths[cursor..column].iter().sum::<f32>()+s.gap*(column-cursor+usize::from(cursor>0)) as f32);
+                                                            }else if cursor>0{ui.add_space(s.gap);}
+                                                            let cell_width=widths[column..column+span].iter().sum::<f32>()+s.gap*span.saturating_sub(1) as f32;
+                                                            ui.allocate_ui_with_layout(egui::vec2(cell_width.max(1.),0.),egui::Layout::top_down(egui::Align::Min),|cell|self.draw(cell,std::slice::from_mut(&mut kids[index])));
+                                                            cursor=column+span;
                                                         }
                                                     });
                                                 });
@@ -435,6 +544,20 @@ impl View<'_> {
                             }
                         }
                     }
+                    Kind::Media{source,poster,video}=>{
+                        let available=ui.available_width();
+                        let width=s.box_model.width.map(|v|v.resolve(available)).or(s.width).unwrap_or(if *video{640.}else{320.}).clamp(1.,available.max(1.));
+                        let height=s.box_model.height.map(|v|v.resolve(width)).unwrap_or(if *video{width*9./16.}else{48.}).clamp(20.,900.);
+                        let (rect,response)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::click());
+                        ui.painter().rect_filled(rect,4.,Color32::from_rgb(30,32,36));
+                        if let Some(texture)=poster.as_ref().and_then(|url|self.textures.get(url)){
+                            ui.painter().image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                        }
+                        let text=if source.is_some(){if *video{"▶ Play video"}else{"▶ Play audio"}}else{"Streaming media requires additional Web APIs"};
+                        ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(),egui::vec2((text.len() as f32*7.+20.).min(width),30.)),4.,Color32::from_black_alpha(190));
+                        ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,text,egui::FontId::proportional(14.),Color32::WHITE);
+                        if response.clicked()&&let Some(url)=source{self.media=Some((url.clone(),*video));}
+                    }
                     Kind::Svg(svg) => {
                         let available=ui.available_width();
                         let mut width=s.box_model.width.map(|v|v.resolve(available)).or(s.width).unwrap_or(svg.width);
@@ -484,47 +607,122 @@ impl View<'_> {
                             }
                         }
                     }
-                    Kind::Form { action,fields,buttons,can_submit } => {
+                    Kind::Form { action,fields,buttons,rows,can_submit } => {
                         let mut submit=None;let mut enter=false;let mut selected_radio=None;
                         let align=match s.align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
                         let available=ui.available_width();
-                        ui.allocate_ui_with_layout(egui::vec2(available,0.),egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true).with_main_align(align),|ui|{
-                            for (index,f) in fields.iter_mut().enumerate().filter(|(_,f)|!f.hidden){
-                                ui.push_id(index,|ui|{
-                                    match &f.control {
-                                        FieldControl::Select(options)=>{
-                                            let label=options.iter().find(|(value,_)|*value==f.value).map(|(_,label)|label.as_str()).unwrap_or("");
-                                            egui::ComboBox::from_id_salt("select").selected_text(label).show_ui(ui,|ui|{
-                                                for (value,label) in options {ui.selectable_value(&mut f.value,value.clone(),label);}
+                        let m=crate::css::geometry::box_metrics(s,available);
+                        let [top,right,bottom,left]=m.padding;
+                        let [bt,br,bb,bl]=m.border;
+                        let outer_width=(m.content_width+left+right+bl+br).min(available).max(1.);
+                        ui.add_space(m.margin[0]);
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),0.),egui::Layout::left_to_right(egui::Align::Min),|ui|{
+                            ui.spacing_mut().item_spacing.x=0.;
+                            ui.add_space(m.margin[3]);
+                            let mut background_slot=None;
+                            let response=ui.allocate_ui_with_layout(
+                                egui::vec2(outer_width,0.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |container| {
+                                    container.set_width(outer_width);
+                                    egui::Frame::new()
+                                        .fill(s.bg.unwrap_or(Color32::TRANSPARENT))
+                                        .corner_radius(s.radius)
+                                        .show(container,|frame|{
+                                            if !s.backgrounds.is_empty(){
+                                                let painter=frame.painter().clone();
+                                                let slot=painter.add(egui::Shape::Noop);
+                                                background_slot=Some((painter,slot));
+                                            }
+                                            frame.spacing_mut().item_spacing=egui::Vec2::ZERO;
+                                            frame.add_space(top+bt);
+                                            frame.allocate_ui_with_layout(egui::vec2(frame.available_width(),0.),egui::Layout::left_to_right(egui::Align::Min),|frame|{
+                                                frame.add_space(left+bl);
+                                                frame.allocate_ui_with_layout(
+                                                    egui::vec2(m.content_width,0.),
+                                                    egui::Layout::left_to_right(egui::Align::Center)
+                                                        .with_main_wrap(true)
+                                                        .with_main_align(align),
+                                                    |ui|{
+                                                        let fallback=FormRow{style:Style::default(),fields:0..fields.len(),buttons:0..buttons.len()};
+                                                        let rows=if rows.is_empty(){std::slice::from_ref(&fallback)}else{rows.as_slice()};
+                                                        let valid=*can_submit&&fields.iter().all(|f|!f.required||match f.control{
+                                                            FieldControl::Checkbox=>f.checked,
+                                                            FieldControl::Radio=>fields.iter().any(|v|v.key==f.key&&v.checked),
+                                                            _=>!f.value.is_empty(),
+                                                        });
+                                                        ui.vertical(|ui|{
+                                                            for (row_index,row) in rows.iter().enumerate(){
+                                                                let metrics=crate::css::geometry::box_metrics(&row.style,m.content_width);
+                                                                let row_width=metrics.content_width;
+                                                                let row_height=metrics.fixed_height.unwrap_or(20.).max(20.);
+                                                                let styled_row=row.style.border_width.iter().any(|v|*v>0.)||row.style.bg.is_some();
+                                                                let reserve=if row.buttons.is_empty(){0.}else{68.};
+                                                                ui.add_space(metrics.margin[0]);
+                                                                let rect=ui.push_id(row_index,|ui|egui::Frame::new()
+                                                                    .fill(row.style.bg.unwrap_or(Color32::TRANSPARENT))
+                                                                    .corner_radius(row.style.radius)
+                                                                    .inner_margin(egui::Margin{left:(metrics.padding[3]+metrics.border[3]).clamp(0.,127.) as i8,right:(metrics.padding[1]+metrics.border[1]).clamp(0.,127.) as i8,top:(metrics.padding[0]+metrics.border[0]).clamp(0.,127.) as i8,bottom:(metrics.padding[2]+metrics.border[2]).clamp(0.,127.) as i8})
+                                                                    .show(ui,|ui|{
+                                                                        ui.allocate_ui_with_layout(egui::vec2(row_width,row_height),egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true).with_main_align(align),|ui|{
+                                                                            for (index,f) in fields.iter_mut().enumerate().filter(|(index,f)|row.fields.contains(index)&&!f.hidden){
+                                                                            ui.push_id(index,|ui|{
+                                                                                match &f.control {
+                                                                                    FieldControl::Select(options)=>{
+                                                                                        let label=options.iter().find(|(value,_)|*value==f.value).map(|(_,label)|label.as_str()).unwrap_or("");
+                                                                                        egui::ComboBox::from_id_salt("select").width(if f.style.box_model.width.is_some(){f.width.min(160.)}else{f.width.min(180.)}).selected_text(label).show_ui(ui,|ui|{
+                                                                                            for (value,label) in options {f.edited|=ui.selectable_value(&mut f.value,value.clone(),label).changed();}
+                                                                                        });
+                                                                                    }
+                                                                                    FieldControl::Checkbox=>{f.edited|=ui.checkbox(&mut f.checked,&f.hint).changed();}
+                                                                                    FieldControl::Radio=>{if ui.radio(f.checked,&f.hint).clicked(){selected_radio=Some(index);}}
+                                                                                    FieldControl::Text|FieldControl::Password=>{
+                                                                                        let input_width=f.style.box_model.width.map(|v|v.resolve(row_width)).unwrap_or(f.width);
+                                                                                        let input_height=f.style.box_model.height.map(|v|v.resolve(row_height)).unwrap_or(20.).min(row_height.max(20.));
+                                                                                        let mut editor=egui::TextEdit::singleline(&mut f.value)
+                                                                                            .password(matches!(f.control,FieldControl::Password))
+                                                                                            .hint_text(&f.hint).char_limit(4096).align(egui::Align2::LEFT_CENTER).desired_width(input_width);
+                                                                                        if styled_row{editor=editor.frame(egui::Frame::NONE);}
+                                                                                        let response=ui.add_sized([input_width.clamp(40.,(row_width-reserve).max(40.)),input_height],editor);
+                                                                                        let stroke=if response.has_focus(){egui::Stroke::new(1.,Color32::from_rgb(82,154,239))}else{egui::Stroke::new(1.,Color32::from_rgb(180,184,190))};
+                                                                                        if !styled_row{ui.painter().rect_stroke(response.rect,3.,stroke,egui::StrokeKind::Inside);}
+                                                                                        f.edited|=response.changed();
+                                                                                        enter|=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
+                                                                                    }
+                                                                                };
+                                                                            });
+                                                                        }
+                                                                            for (index,button) in buttons.iter().enumerate().filter(|(index,_)|row.buttons.contains(index)){
+                                                                                if ui.add_enabled(valid,egui::Button::new(&button.label).frame(!styled_row)).clicked(){submit=Some(index);}
+                                                                            }
+                                                                        });
+                                                                    })).inner.response.rect;
+                                                                draw_border(ui,rect,&row.style);
+                                                                ui.add_space(metrics.margin[2]);
+                                                            }
+                                                        });
+                                                        if let Some(index)=selected_radio{
+                                                            let key=fields[index].key.clone();
+                                                            for (i,f) in fields.iter_mut().enumerate(){if f.key==key&&matches!(f.control,FieldControl::Radio){f.checked=i==index;f.edited=true;}}
+                                                        }
+                                                        if enter&&valid&&!buttons.is_empty(){submit=Some(0);}
+                                                    },
+                                                );
+                                                frame.add_space(right+br);
                                             });
-                                        }
-                                        FieldControl::Checkbox=>{ui.checkbox(&mut f.checked,&f.hint);}
-                                        FieldControl::Radio=>{if ui.radio(f.checked,&f.hint).clicked(){selected_radio=Some(index);}}
-                                        FieldControl::Text|FieldControl::Password=>{
-                                            let response=ui.add(egui::TextEdit::singleline(&mut f.value)
-                                                .password(matches!(f.control,FieldControl::Password))
-                                                .hint_text(&f.hint).char_limit(4096).desired_width(f.width.min(available*0.85)));
-                                            let stroke=if response.has_focus(){egui::Stroke::new(1.,Color32::from_rgb(82,154,239))}else{egui::Stroke::new(1.,Color32::from_rgb(180,184,190))};
-                                            ui.painter().rect_stroke(response.rect,3.,stroke,egui::StrokeKind::Inside);
-                                            enter|=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
-                                        }
-                                    };
-                                });
+                                            frame.add_space(bottom+bb);
+                                        })
+                                },
+                            );
+                            let rect=response.inner.response.rect;
+                            if let Some((painter,slot))=background_slot{
+                                let shapes=background_shapes(rect,&s.backgrounds,self.textures,ui.ctx().viewport_rect());
+                                painter.set(slot,egui::Shape::Vec(shapes));
                             }
-                            if let Some(index)=selected_radio {
-                                let key=fields[index].key.clone();
-                                for (i,f) in fields.iter_mut().enumerate(){if f.key==key&&matches!(f.control,FieldControl::Radio){f.checked=i==index;}}
-                            }
-                            let valid=*can_submit&&fields.iter().all(|f|!f.required||match f.control{
-                                FieldControl::Checkbox=>f.checked,
-                                FieldControl::Radio=>fields.iter().any(|v|v.key==f.key&&v.checked),
-                                _=>!f.value.is_empty(),
-                            });
-                            for (index,button) in buttons.iter().enumerate(){
-                                if ui.add_enabled(valid,egui::Button::new(&button.label)).clicked(){submit=Some(index);}
-                            }
-                            if enter&&valid&&!buttons.is_empty(){submit=Some(0);}
+                            draw_border(ui,rect,s);
+                            ui.add_space(m.margin[1]);
                         });
+                        ui.add_space(m.margin[2]);
                         if let Some(index)=submit&&let Ok(mut target)=url::Url::parse(action){
                             target.set_query(None);
                             for f in fields.iter().filter(|f|!f.key.is_empty()&&(!matches!(f.control,FieldControl::Checkbox|FieldControl::Radio)||f.checked)){
@@ -539,15 +737,18 @@ impl View<'_> {
                         let align = b.runs.first().map_or(0, |r| r.style.align);
                         if self.query.is_empty()&&b.runs.iter().all(|run|run.style.link.is_none()&&run.style.opacity.is_none()) {
                             let align=match align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
+                            let wrap_mode=if b.runs.iter().all(|run|!run.style.white_space.wraps()){
+                                egui::TextWrapMode::Extend
+                            }else{egui::TextWrapMode::Wrap};
                             let mut job=egui::text::LayoutJob::default();job.halign=align;
                             for run in &b.runs{rich_run(run).append_to(&mut job,ui.style(),egui::FontSelection::Default,egui::Align::Center);}
                             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),0.),egui::Layout::top_down(align),|ui|{
-                                ui.add(egui::Label::new(job).halign(align).wrap());
+                                ui.add(egui::Label::new(job).halign(align).wrap_mode(wrap_mode));
                             });
                             return;
                         }
                         let layout = egui::Layout::left_to_right(egui::Align::Center)
-                            .with_main_wrap(true)
+                            .with_main_wrap(wraps_runs(&b.runs))
                             .with_main_align(match align {
                                 1 => egui::Align::Center,
                                 2 => egui::Align::Max,
@@ -576,15 +777,16 @@ impl View<'_> {
                                     let parent_opacity=ui.opacity();
                                     if let Some(opacity)=st.opacity {if b.style.opacity.is_none(){ui.multiply_opacity(opacity);}}
                                     let r = if let Some(url) = &st.link {
-                                        let r = ui
-                                            .add(egui::Link::new(txt))
-                                            .on_hover_text(url.as_ref());
+                                        let previous_wrap=ui.style().wrap_mode;
+                                        ui.style_mut().wrap_mode=Some(run_wrap_mode(st.white_space));
+                                        let r=ui.add(egui::Link::new(txt)).on_hover_text(url.as_ref());
+                                        ui.style_mut().wrap_mode=previous_wrap;
                                         if r.clicked() {
                                             self.clicked = Some(url.to_string())
                                         }
                                         r
                                     } else {
-                                        ui.add(egui::Label::new(txt).wrap())
+                                        ui.add(egui::Label::new(txt).wrap_mode(run_wrap_mode(st.white_space)))
                                     };
                                     ui.set_opacity(parent_opacity);
                                     if focused && self.seek {
@@ -637,20 +839,83 @@ mod tests {
     #[test]
     fn flex_items_grow_shrink_and_wrap(){
         let items=[item(100.,1.,1.),item(100.,1.,1.)];
-        let grown=flex_rows(&items,300.,10.,false);
+        let grown=flex_rows(&items,300.,10.,false,|_|160.);
         assert_eq!(grown.len(),1);
         assert_eq!(grown[0].1,[145.,145.]);
-        let shrunk=flex_rows(&items,150.,0.,false);
+        let shrunk=flex_rows(&items,150.,0.,false,|_|160.);
         assert_eq!(shrunk[0].1,[75.,75.]);
-        let wrapped=flex_rows(&items,150.,0.,true);
+        let wrapped=flex_rows(&items,150.,0.,true,|_|160.);
         assert_eq!(wrapped.len(),2);
         assert_eq!(wrapped.iter().map(|(indices,_)|indices.len()).collect::<Vec<_>>(),[1,1]);
     }
 
     #[test]
+    fn flex_row_align_items_positions_children_on_cross_axis(){
+        fn render(align_items:&str)->(f32,f32){
+            let mut page=crate::render::layout::build_page("https://example.org/",&format!(r#"
+                <div style="display:flex;align-items:{align_items};width:300px;height:120px">
+                    <span style="font-size:10px">small</span><span style="font-size:30px">large</span>
+                </div>"#));
+            let ctx=egui::Context::default();
+            let textures=HashMap::new();
+            let mut view=View{
+                textures:&textures,query:"",target:None,event:None,interactive:true,clicked:None,media:None,
+                matches:0,selected:0,seek:false,
+            };
+            let mut output=ctx.run_ui(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.,300.))),
+                ..Default::default()
+            },|ui|view.show(ui,&mut page));
+            let text_y=|text:&str|output.shapes.iter().find_map(|shape|match &shape.shape{
+                egui::Shape::Text(glyph) if glyph.galley.job.text==text=>Some(glyph.pos.y),
+                _=>None,
+            }).expect("flex child text");
+            let positions=(text_y("small"),text_y("large"));
+            output.textures_delta.clear();
+            positions
+        }
+
+        let start=render("flex-start");
+        let center=render("center");
+        let end=render("flex-end");
+        assert!((start.0-start.1).abs()<1.,"flex-start should align item tops: {start:?}");
+        assert!(center.0>start.0+2.,"center should move the shorter item down: {center:?}");
+        assert!(end.0>center.0+2.,"flex-end should move the shorter item below center: {end:?}");
+    }
+
+    #[test]
+    fn named_grid_areas_place_sidebar_and_article(){
+        let style=Style{grid_areas:vec![vec!["header".into(),"header".into()],vec!["side".into(),"article".into()]],..Default::default()};
+        let kids=["article","header","side"].map(|area|Block{style:Style{grid_area:Some(area.into()),..Default::default()},..Default::default()});
+        assert_eq!(grid_rows(&style,&kids,2),vec![vec![(1,0,2)],vec![(2,0,1),(0,1,1)]]);
+    }
+    #[test]
+    fn grid_auto_fit_respects_minimums(){
+        use crate::css::Length;
+        let min=Length{px:120.,fraction:0.};
+        let style=Style{grid_columns:vec![GridTrack::AutoRepeat(min,1.,true)],gap:10.,..Default::default()};
+        assert_eq!(grid_widths(&style,400.,2),[195.,195.]);
+        let style=Style{grid_columns:vec![GridTrack::MinFraction(min,1.),GridTrack::Fraction(1.)],..Default::default()};
+        assert_eq!(grid_widths(&style,200.,2),[120.,80.]);
+    }
+    #[test]
     fn grid_fraction_tracks_fill_remaining_space(){
         let style=Style{grid_columns:vec![GridTrack::Fraction(1.),GridTrack::Fraction(2.)],gap:10.,..Default::default()};
-        assert_eq!(grid_widths(&style,310.),[100.,200.]);
+        assert_eq!(grid_widths(&style,310.,2),[100.,200.]);
+    }
+
+    #[test]
+    fn white_space_selects_wrapping_or_unbounded_text_layout(){
+        assert_eq!(run_wrap_mode(crate::css::WhiteSpace::Normal),egui::TextWrapMode::Wrap);
+        assert_eq!(run_wrap_mode(crate::css::WhiteSpace::PreWrap),egui::TextWrapMode::Wrap);
+        assert_eq!(run_wrap_mode(crate::css::WhiteSpace::Nowrap),egui::TextWrapMode::Extend);
+        assert_eq!(run_wrap_mode(crate::css::WhiteSpace::Pre),egui::TextWrapMode::Extend);
+        let runs=[
+            Run{text:"plain".into(),style:Style{white_space:crate::css::WhiteSpace::Nowrap,..Default::default()}},
+            Run{text:"preserved".into(),style:Style{white_space:crate::css::WhiteSpace::Pre,..Default::default()}},
+        ];
+        assert!(!wraps_runs(&runs));
+        assert!(wraps_runs(&[Run{text:"wrapped".into(),style:Style::default()}]));
     }
 
     #[test]
@@ -696,5 +961,101 @@ mod tests {
         let rect = positioned_rect(containing, &style);
         assert_eq!(rect.min, egui::pos2(395., 255.));
         assert_eq!(rect.size(), egui::vec2(100., 40.));
+    }
+
+    #[test]
+    fn centered_form_honors_width_and_auto_margins() {
+        let ctx=egui::Context::default();
+        let mut page=Page::default();
+        page.blocks.push(Block{
+            kind:Kind::Form{
+                action:"https://example.test/".into(),
+                fields:vec![Field{
+                    key:"q".into(),hint:"Search".into(),value:String::new(),hidden:false,
+                    required:false,control:FieldControl::Text,checked:false,edited:false,width:100.,style:Style::default(),
+                }],
+                buttons:Vec::new(),rows:Vec::new(),can_submit:true,
+            },
+            style:Style{
+                box_model:crate::css::BoxModel{
+                    width:Some(Length{px:200.,fraction:0.}),
+                    auto_margin:[false,true,false,true],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let textures=HashMap::new();
+        let mut view=View{
+            textures:&textures,query:"",target:None,event:None,interactive:true,clicked:None,media:None,
+            matches:0,selected:0,seek:false,
+        };
+        let mut output=ctx.run_ui(
+            egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.,400.))),
+                ..Default::default()
+            },
+            |ui|view.show(ui,&mut page),
+        );
+        let input=output.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::epaint::Shape::Rect(rect) if (rect.rect.width()-100.).abs()<1.=>Some(rect.rect),
+            _=>None,
+        }).expect("text input frame");
+        output.textures_delta.clear();
+        assert!((input.left()-200.).abs()<10.);
+    }
+
+    #[test]
+    fn fragment_target_inside_group_scrolls_into_view() {
+        let body = (0..24)
+            .map(|index| format!("<p>Before target {index}</p>"))
+            .collect::<String>();
+        let html = format!(
+            "<main style='width:500px;padding:8px'>{body}<h1 id='article-target'>Article</h1></main>"
+        );
+        let mut page = crate::render::layout::build_page("https://example.test/", &html);
+        let ctx = egui::Context::default();
+        let textures = HashMap::new();
+        let mut view = View {
+            textures: &textures,
+            query: "",
+            target: Some("article-target".into()),
+            event: None,
+            interactive: true,
+            clicked: None,
+            media: None,
+            matches: 0,
+            selected: 0,
+            seek: false,
+        };
+        fn contains_anchor(blocks: &[Block], target: &str) -> bool {
+            blocks.iter().any(|block| {
+                block.anchor.as_deref() == Some(target)
+                    || matches!(&block.kind, Kind::Group(children) if contains_anchor(children, target))
+            })
+        }
+        assert!(contains_anchor(&page.blocks, "article-target"));
+        let mut offset = 0.;
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600., 200.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let area = egui::ScrollArea::vertical()
+                        .id_salt("fragment-target")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| view.show(ui, &mut page));
+                    offset = area.state.clamped_offset().y;
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(offset > 0., "the nested fragment target should scroll into view");
     }
 }

@@ -1,3 +1,4 @@
+let engineMediaDialog=null
 const $=id=>document.getElementById(id), paths={
 plus:'M12 5v14M5 12h14',panel:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16',back:'M15 5l-7 7 7 7',forward:'M9 5l7 7-7 7',reload:'M20 10a8 8 0 1 0-2 8M20 4v6h-6',up:'M12 20V4m-7 7 7-7 7 7',x:'M6 6l12 12M6 18 18 6',star:'M12 2l3 7 7 .5-5.5 5 1.7 7L12 18l-6.2 3.5 1.7-7-5.5-5L9 9Z',chat:'M14 14a5.5 5.5 0 1 1-10 3l-1 3 3-1a5.5 5.5 0 0 1 8-5M9 9a6 6 0 1 1 11 4l1 3-3-1-3 1'}
 function icon(name){if(name==='more')return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>';return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>'}
@@ -62,6 +63,42 @@ Object.assign(translations.en,{
 Object.assign(translations.ru,{
  'Back to Meow':'К продукту'
 })
+Object.assign(translations.en,{
+ 'Проверить обновления':'Check for updates',
+ 'Обновление Meow Browser':'Meow Browser update',
+ 'Найдено обновление':'An update is available',
+ 'Заметки к выпуску':'Release notes',
+ 'Скачать и установить':'Download and install',
+ 'Позже':'Later',
+ 'Проверка обновлений…':'Checking for updates…',
+ 'Загрузка обновления…':'Downloading update…',
+ 'Проверка загруженного файла…':'Verifying downloaded file…',
+ 'Установка обновления. Meow Browser перезапустится.':'Installing update. Meow Browser will restart.',
+ 'Обновлений нет. У вас последняя версия.':'Meow Browser is up to date.',
+ 'Загрузка обновления отменена.':'Update download canceled.',
+ 'Проверить ещё раз':'Check again',
+ 'Автообновление сейчас доступно только в Windows.':'In-app updates are currently available on Windows only.',
+ 'Браузер обновлён':'Meow Browser has been updated',
+ 'Не удалось обновить браузер. Предыдущая версия восстановлена.':'The update failed. The previous version was restored.'
+})
+Object.assign(translations.ru,{
+ 'Check for updates':'Проверить обновления',
+ 'Meow Browser update':'Обновление Meow Browser',
+ 'An update is available':'Найдено обновление',
+ 'Release notes':'Заметки к выпуску',
+ 'Download and install':'Скачать и установить',
+ 'Later':'Позже',
+ 'Checking for updates…':'Проверка обновлений…',
+ 'Downloading update…':'Загрузка обновления…',
+ 'Verifying downloaded file…':'Проверка загруженного файла…',
+ 'Installing update. Meow Browser will restart.':'Установка обновления. Meow Browser перезапустится.',
+ 'Meow Browser is up to date.':'Обновлений нет. У вас последняя версия.',
+ 'Update download canceled.':'Загрузка обновления отменена.',
+ 'Check again':'Проверить ещё раз',
+ 'In-app updates are currently available on Windows only.':'Автообновление сейчас доступно только в Windows.',
+ 'Meow Browser has been updated':'Браузер обновлён',
+ 'The update failed. The previous version was restored.':'Не удалось обновить браузер. Предыдущая версия восстановлена.'
+})
 const defaults={theme:'Светлая',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:false}
 const cats={orange:'meow.png',black:'meow2.png'}
 const initial=[['Google','https://google.com'],['YouTube','https://youtube.com'],['GitHub','https://github.com'],['Википедия','https://ru.wikipedia.org']].map(([name,url])=>({name,url}))
@@ -69,7 +106,7 @@ function read(k,f){try{return JSON.parse(localStorage.getItem('meow.'+k))??f}cat
 function save(k,v){if(preview)return;try{localStorage.setItem('meow.'+k,JSON.stringify(v))}catch{notify('Сохранение недоступно')}}
 const savedPrefs=read('prefs',{})
 if(preview){const params=new URLSearchParams(location.search);savedPrefs.theme=params.get('theme')==='dark'?'Тёмная':'Светлая';savedPrefs.lang=params.get('lang')==='ru'?'ru':'en'}
-let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options
+let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options,updatePhase='idle',updatePending=false,updateStatusText=''
 if(!cats[prefs.cat])prefs.cat=defaults.cat
 function tr(value){return translations[prefs.lang]?.[value]||value}
 function catSrc(){return cats[prefs.cat]||cats.orange}
@@ -125,12 +162,13 @@ function parse(v,search=true){
 function el(parent,tag,cls='',txt=''){let n=document.createElement(tag);n.className=cls;n.textContent=tr(txt);parent.append(n);return n}
 function button(p,name,ico,fn,cls=''){let b=el(p,'button',cls);if(ico)b.innerHTML=icon(ico);if(name)el(b,'span','',name);b.onclick=fn;return b}
 function small(p,name,ico,fn){let b=button(p,'',ico,fn,'mini');b.title=tr(name);b.setAttribute('aria-label',b.title);return b}
-function notify(s){clearTimeout(timer);$('toast').textContent=tr(s);$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,2200)}
+function notify(s,duration=2200){clearTimeout(timer);$('toast').textContent=tr(s);$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,duration)}
 
 let sentOverlay='[]'
 function updateOverlay(){
  if(!desktop)return
- const rects=[menu,$('matches')].filter(node=>!node.hidden).map(node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})
+ const dialog=$('update-dialog')
+ const rects=[menu,$('matches'),dialog].filter(node=>node===dialog?dialog.open:!node.hidden).map(node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})
  const serialized=JSON.stringify(rects)
  if(serialized===sentOverlay)return
  sentOverlay=serialized;nativeSend({cmd:'ui-overlay',rects})
@@ -256,6 +294,7 @@ function apply(){
 }
 function star(){let on=marks.some(x=>x.url===current());$('fav').classList.toggle('marked',on);$('fav').title=tr(on?'Удалить закладку':'Добавить закладку');$('fav').setAttribute('aria-label',$('fav').title)}
 function draw(){
+ closeEngineMedia();
  hide();apply();renderTabs();persist();let u=current(),r=route(u)
  a.value=displayAddress(u);updatePageIndicator(u);q.value=t.draft;star();$('back').disabled=!t.pos;$('forward').disabled=t.pos===t.entries.length-1
  document.title=title(u)+' · Meow';const useCat=!!desktop&&prefs.renderer==='catengine'&&catEnginePage(u)
@@ -266,7 +305,7 @@ function draw(){
    currentEpoch++;
    const historyMode=t.engineHistory||''
    t.engineHistory=''
-   desktop.show(tabId(t),useCat?u:host(u)?u:'',tabs.map(tabId),currentEpoch,prefs.renderer,historyMode)
+   desktop.show(tabId(t),useCat?u:host(u)?u:'',tabs.map(tabId),currentEpoch,prefs.renderer,historyMode,document.documentElement.dataset.theme)
    requestAnimationFrame(measureNativeView)
    if(useCat){showCatEnginePage(u);return}
    if(host(u))return
@@ -298,9 +337,155 @@ function aboutPage(){
  const shell=el(page,'div','about-page'),mark=el(shell,'img','about-logo')
  mark.src=catSrc();mark.alt='Meow'
  el(shell,'h1','','Meow Browser')
- el(shell,'p','about-build','0.12.0 · Build 12')
+ el(shell,'p','about-build','v'+(desktop?.version||'0.13.0'))
+ if(desktop){
+  button(shell,'Проверить обновления','reload',()=>checkForUpdates(false),'soft').disabled=!desktop.updateSupported
+  const status=el(shell,'small','about-update-status',updateStatusText||(!desktop.updateSupported?'Автообновление сейчас доступно только в Windows.':''))
+  status.hidden=!updateStatusText&&desktop.updateSupported
+ }
  button(shell,'Руководство по стилю','',()=>visit('meow://guide'),'primary about-guide')
 }
+function setUpdateStatus(text){
+ updateStatusText=text
+ const status=$('about-update-status')
+ if(status){status.textContent=tr(text);status.hidden=!text}
+}
+function setUpdateDialog(status,action,actionVisible=true,disabled=false){
+ $('update-status').textContent=tr(status)
+ const button=$('update-action')
+ button.textContent=tr(action)
+ button.hidden=!actionVisible
+ button.disabled=disabled
+}
+function showUpdateDialog(){
+ hide()
+ if($('modal').open||$('confirmation').open){updatePending=true;notify('Найдено обновление');return}
+ const dialog=$('update-dialog')
+ if(!dialog.open)dialog.showModal()
+ requestAnimationFrame(updateOverlay)
+}
+function checkForUpdates(silent){
+ updatePhase='checking'
+ $('update-later').disabled=false
+ setUpdateStatus('Проверка обновлений…')
+ $('update-title').textContent=tr('Обновление Meow Browser')
+ $('update-version').textContent=''
+ $('update-notes').hidden=true
+ $('update-notes-label').hidden=true
+ $('update-progress').hidden=true
+ $('update-progress-label').hidden=true
+ setUpdateDialog('Проверка обновлений…','',false,true)
+ if(!silent)showUpdateDialog()
+ nativeSend({cmd:'update-check',silent})
+}
+function closeUpdateDialog(){
+ if(updatePhase==='installing')return
+ if(updatePhase==='downloading'||updatePhase==='cancelling'){
+  updatePhase='cancelling'
+  nativeSend({cmd:'update-cancel'})
+ }
+ const dialog=$('update-dialog')
+ if(dialog.open)dialog.close()
+ updateOverlay()
+}
+function handleUpdateMessage(message){
+ if(!message||typeof message.type!=='string')return
+ if(message.type==='checking'){
+  updatePhase='checking'
+  $('update-later').disabled=false
+  setUpdateStatus('Проверка обновлений…')
+  setUpdateDialog('Проверка обновлений…','',false,true)
+  return
+ }
+ if(message.type==='available'){
+  updatePhase='available'
+  $('update-later').disabled=false
+  const version=typeof message.version==='string'?message.version:''
+  $('update-title').textContent=tr('Найдено обновление')
+  $('update-version').textContent=version?'v'+version:''
+  const notes=$('update-notes')
+  notes.textContent=typeof message.notes==='string'?message.notes:''
+  notes.hidden=!notes.textContent.trim()
+  $('update-notes-label').hidden=notes.hidden
+  $('update-progress').hidden=true
+  $('update-progress-label').hidden=true
+  const size=Number(message.size)
+  const suffix=Number.isFinite(size)&&size>0?' · '+(size/1048576).toFixed(1)+' MB':''
+  const status=tr('Найдено обновление')+(version?' · v'+version:'')+suffix
+  setUpdateStatus(status)
+  setUpdateDialog(status,'Скачать и установить',true)
+  showUpdateDialog()
+  return
+ }
+ if(message.type==='up-to-date'){
+  updatePhase='up-to-date'
+  $('update-later').disabled=false
+  setUpdateStatus('Обновлений нет. У вас последняя версия.')
+  $('update-title').textContent=tr('Обновление Meow Browser')
+  $('update-version').textContent=''
+  $('update-notes').hidden=true
+  $('update-notes-label').hidden=true
+  $('update-progress').hidden=true
+  $('update-progress-label').hidden=true
+  setUpdateDialog('Обновлений нет. У вас последняя версия.','',false)
+  if(!message.silent)showUpdateDialog()
+  return
+ }
+ if(message.type==='downloading'){
+  updatePhase='downloading'
+  $('update-later').disabled=false
+  $('update-title').textContent=tr('Загрузка обновления…')
+  $('update-progress').value=0
+  $('update-progress').hidden=false
+  $('update-progress-label').hidden=false
+  $('update-progress-label').textContent='0%'
+  setUpdateDialog('Загрузка обновления…','',false)
+  showUpdateDialog()
+  return
+ }
+ if(message.type==='progress'){
+  const total=Number(message.total),downloaded=Number(message.downloaded)
+  const percent=total>0?Math.min(100,downloaded/total*100):0
+  $('update-progress').value=percent
+  $('update-progress-label').textContent=percent.toFixed(0)+'% · '+(downloaded/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MB'
+  return
+ }
+ if(message.type==='installing'){
+  updatePhase='installing'
+  $('update-later').disabled=true
+  setUpdateDialog('Установка обновления. Meow Browser перезапустится.','',false,true)
+  $('update-title').textContent=tr('Обновление Meow Browser')
+  return
+ }
+ if(message.type==='canceled'){
+  updatePhase='idle'
+  setUpdateStatus('Загрузка обновления отменена.')
+  return
+ }
+ if(message.type==='error'){
+  updatePhase='error'
+  $('update-later').disabled=false
+  const error=typeof message.message==='string'?message.message.slice(0,600):'Update failed.'
+  setUpdateStatus(error)
+  $('update-title').textContent=tr('Обновление Meow Browser')
+  $('update-version').textContent=''
+  $('update-progress').hidden=true
+  $('update-progress-label').hidden=true
+  $('update-notes').hidden=true
+  $('update-notes-label').hidden=true
+  setUpdateDialog(error,'Проверить ещё раз',!message.silent)
+  if(!message.silent)showUpdateDialog()
+ }
+}
+$('update-action').onclick=()=>{if(updatePhase==='error'){checkForUpdates(false);return}if(updatePhase==='available'){updatePhase='downloading';setUpdateDialog('Загрузка обновления…','',false);nativeSend({cmd:'update-install'})}}
+$('update-later').onclick=closeUpdateDialog
+$('update-dialog').addEventListener('cancel',event=>{event.preventDefault();closeUpdateDialog()})
+$('update-dialog').addEventListener('close',updateOverlay)
+const showPendingUpdate=()=>{if(updatePending){updatePending=false;showUpdateDialog()}}
+$('modal').addEventListener('close',showPendingUpdate)
+$('confirmation').addEventListener('close',showPendingUpdate)
+window.addEventListener('resize',updateOverlay)
+window.meowUpdateEvent=handleUpdateMessage
 function guidePage(){
  const top=el(page,'div','guide-top')
  button(top,'К продукту','back',()=>visit('meow://about'),'soft')
@@ -503,7 +688,7 @@ const identities=new WeakMap()
 let serial=0
 function tabId(obj){if(!identities.has(obj))identities.set(obj,++serial);return identities.get(obj)}
 let currentEpoch=0
-let surface=null,engineMovement=null,engineMoveScheduled=false
+let surface=null,engineMovement=null,engineMoveScheduled=false,engineKeyboard=null
 function ensureSurface(){
  if(surface)return !!surface.gl
  surface=new MeowSurface()
@@ -520,6 +705,7 @@ function showCatEnginePage(){
   return
  }
  page.replaceChildren(surface.node)
+ if(engineKeyboard)page.appendChild(engineKeyboard)
  surface.node.style.opacity='0'
  attachSurfaceInput()
 }
@@ -531,11 +717,26 @@ function measureNativeView(){
 function currentFor(tab){return tab.entries[tab.pos]}
 function engineEvent(e,kind,extra={}){
  const rect=surface.node.getBoundingClientRect()
- const x=(e.clientX-rect.left)*surface.node.width/Math.max(1,rect.width)
- const y=(e.clientY-rect.top)*surface.node.height/Math.max(1,rect.height)
- return {epoch:currentEpoch,kind,x,y,ctrl:e.ctrlKey,shift:e.shiftKey,alt:e.altKey,...extra}
+ const x=Number.isFinite(e.clientX)?(e.clientX-rect.left)*surface.node.width/Math.max(1,rect.width):0
+ const y=Number.isFinite(e.clientY)?(e.clientY-rect.top)*surface.node.height/Math.max(1,rect.height):0
+ return {epoch:currentEpoch,kind,x,y,ctrl:!!e.ctrlKey,shift:!!e.shiftKey,alt:!!e.altKey,...extra}
+}
+function closeEngineMedia(){if(engineMediaDialog?.open)engineMediaDialog.close()}
+function playEngineMedia(url,video){
+ let source;try{source=new URL(url)}catch{return}
+ if(!['https:','http:'].includes(source.protocol)||source.username||source.password)return
+ closeEngineMedia()
+ const dialog=document.createElement('dialog');dialog.className='engine-media-dialog'
+ const player=document.createElement(video?'video':'audio')
+ player.controls=true;player.preload='metadata';player.src=source.href;player.setAttribute('referrerpolicy','no-referrer')
+ const footer=document.createElement('footer'),close=document.createElement('button');close.textContent=tr('Закрыть')
+ close.onclick=()=>dialog.close();footer.appendChild(close);dialog.append(player,footer);document.body.appendChild(dialog)
+ dialog.addEventListener('close',()=>{player.pause();player.removeAttribute('src');player.load();dialog.remove();if(engineMediaDialog===dialog)engineMediaDialog=null})
+ engineMediaDialog=dialog;dialog.showModal();player.play().catch(()=>{})
 }
 function handleEngineMessage(msg){
+ if(msg.type==='media'&&msg.epoch===currentEpoch&&msg.id===tabId(t)&&typeof msg.url==='string'){playEngineMedia(msg.url,msg.video===true);return}
+ if(msg.type==='clipboard'&&msg.epoch===currentEpoch&&typeof msg.text==='string'){navigator.clipboard.writeText(msg.text).catch(()=>{});return}
  if(msg.type==='loading'){
   const tab=tabs.find(x=>tabId(x)===msg.id)
   if(tab){tab.loading=true;renderTabs()}
@@ -555,7 +756,7 @@ function handleEngineMessage(msg){
     page.replaceChildren();const box=el(page,'div','message');el(box,'h1','','Could not open page');el(box,'p','',msg.error)
     button(box,'Try again','reload',()=>desktop.reload(),'primary')
    }else{
-    if(!surface.node.isConnected)page.replaceChildren(surface.node)
+    if(!surface.node.isConnected){page.replaceChildren(surface.node);if(engineKeyboard)page.appendChild(engineKeyboard)}
     surface.node.style.opacity='1'
    }
    if(msg.loading===false){t.loading=false;renderTabs()}
@@ -599,22 +800,50 @@ function attachSurfaceInput(){
  if(!surface||surface.node.dataset.inputReady)return
  const node=surface.node
  node.dataset.inputReady='true'
+ const keyboard=document.createElement('textarea')
+ keyboard.className='engine-keyboard';keyboard.tabIndex=-1;keyboard.setAttribute('aria-label',tr('CatEngine page'))
+ keyboard.autocomplete='off';keyboard.spellcheck=false;keyboard.setAttribute('autocorrect','off')
+ engineKeyboard=keyboard;page.appendChild(keyboard)
+ let composing=false
+ const sendText=()=>{
+  if(composing||!keyboard.value)return
+  const text=keyboard.value;keyboard.value=''
+  const chars=Array.from(text)
+  for(let start=0;start<chars.length;start+=512)desktop.input(engineEvent({},'text',{text:chars.slice(start,start+512).join('')}))
+ }
+ keyboard.addEventListener('compositionstart',()=>{composing=true})
+ keyboard.addEventListener('compositionend',()=>{composing=false;queueMicrotask(sendText)})
+ keyboard.addEventListener('input',e=>{if(!e.isComposing)sendText()})
+ keyboard.addEventListener('paste',e=>{
+  const text=e.clipboardData?.getData('text/plain')
+  if(text!==undefined){e.preventDefault();keyboard.value=text;sendText()}
+ })
  node.addEventListener('pointermove',e=>{
   engineMovement=engineEvent(e,'move')
   if(!engineMoveScheduled){engineMoveScheduled=true;requestAnimationFrame(()=>{engineMoveScheduled=false;if(engineMovement){desktop.input(engineMovement);engineMovement=null}})}
  })
- node.addEventListener('pointerdown',e=>{node.focus();node.setPointerCapture(e.pointerId);desktop.input(engineEvent(e,'button',{button:e.button,down:true}))})
+ node.addEventListener('pointerdown',e=>{keyboard.focus({preventScroll:true});node.setPointerCapture(e.pointerId);desktop.input(engineEvent(e,'button',{button:e.button,down:true}))})
  node.addEventListener('pointerup',e=>desktop.input(engineEvent(e,'button',{button:e.button,down:false})))
  node.addEventListener('pointercancel',e=>desktop.input(engineEvent(e,'button',{button:e.button,down:false})))
  node.addEventListener('pointerleave',e=>desktop.input(engineEvent(e,'leave')))
  node.addEventListener('contextmenu',e=>e.preventDefault())
- node.addEventListener('wheel',e=>{e.preventDefault();const scale=e.deltaMode===1?32:e.deltaMode===2?node.height:1;desktop.input(engineEvent(e,'wheel',{x:-e.deltaX*scale,y:-e.deltaY*scale}))},{passive:false})
- node.addEventListener('keydown',e=>{
-  if(e.isComposing)return
-  if(e.key.length===1&&!e.ctrlKey&&!e.altKey&&!e.metaKey){e.preventDefault();desktop.input(engineEvent(e,'text',{text:e.key}));return}
-  e.preventDefault();desktop.input(engineEvent(e,'key',{key:e.key,down:true}))
- })
- node.addEventListener('keyup',e=>desktop.input(engineEvent(e,'key',{key:e.key,down:false})))
+ node.addEventListener('wheel',e=>{e.preventDefault();const scale=e.deltaMode===1?32:e.deltaMode===2?node.height:1;desktop.input(engineEvent(e,'wheel',{delta_x:-e.deltaX*scale,delta_y:-e.deltaY*scale}))},{passive:false})
+ const keyName=e=>((e.ctrlKey||e.metaKey)&&/^Key[A-Z]$/.test(e.code))?e.code.slice(3):e.key
+ const handleKey=e=>{
+  if(e.isComposing||composing)return
+  const shortcut=(e.ctrlKey||e.metaKey)&&!e.getModifierState('AltGraph')
+  if(shortcut&&keyName(e).toLowerCase()==='v')return
+  if(!shortcut&&(!e.altKey||e.getModifierState('AltGraph'))&&Array.from(e.key).length===1)return
+  if(['Shift','Control','Alt','Meta','AltGraph'].includes(e.key))return
+  e.preventDefault()
+  desktop.input(engineEvent(e,'key',{key:keyName(e),down:true,repeat:e.repeat}))
+ }
+ keyboard.addEventListener('keydown',handleKey)
+ keyboard.addEventListener('keyup',e=>{if(!e.isComposing)desktop.input(engineEvent(e,'key',{key:keyName(e),down:false}))})
+ // A keyboard-focused canvas (e.g. Tab navigation) forwards focus to the
+ // browser's text input bridge so IME and clipboard events are available.
+ node.addEventListener('focus',()=>keyboard.focus({preventScroll:true}))
+
 }
 window.meowState=state=>{
  if(state.note)notify(state.note)
@@ -672,4 +901,12 @@ if(desktop){
 const startUrl=preview?home:window.meowStartUrl||home
 const session=!preview&&prefs.restore&&read('session',null)
 if(session?.tabs?.length){tabs.push(...session.tabs);t=tabs[session.index]||tabs[0];draw()}else create(startUrl)
-if(desktop)nativeSend({cmd:'ready'})
+if(desktop){
+ if(desktop.updateComplete)notify('Браузер обновлён',10000)
+ if(desktop.updateFailed)notify('Не удалось обновить браузер. Предыдущая версия восстановлена.',10000)
+ if(desktop.updateSupported){
+  const lastCheck=read('updateCheckAt',0)
+  if(Date.now()-Number(lastCheck)>86400000){save('updateCheckAt',Date.now());nativeSend({cmd:'update-check',silent:true})}
+ }
+ nativeSend({cmd:'ready'})
+}

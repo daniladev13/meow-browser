@@ -11,13 +11,13 @@ const MAX_MSG: usize = 65536;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
-    Show { id: u64, url: String, live: Vec<u64>, epoch: u64, #[serde(default)] history: String },
+    Show { id: u64, url: String, live: Vec<u64>, epoch: u64, #[serde(default)] history: String, #[serde(default)] color_scheme: String },
     Viewport { width: u32, height: u32 },
     Reload,
     Input { epoch: u64, kind: String, #[serde(default)] x: f32, #[serde(default)] y: f32,
         #[serde(default)] button: u8, #[serde(default)] down: bool, #[serde(default)] key: String,
         #[serde(default)] text: String, #[serde(default)] ctrl: bool, #[serde(default)] shift: bool,
-        #[serde(default)] alt: bool },
+        #[serde(default)] alt: bool, #[serde(default)] repeat: bool, #[serde(default)] delta_x: Option<f32>, #[serde(default)] delta_y: Option<f32> },
     Quit,
 }
 fn emit(v: Value) -> io::Result<()> {
@@ -80,7 +80,7 @@ fn send_frame(ctx: &Context, mut output: egui::FullOutput, id: u64, epoch: u64, 
     let free: Vec<_> = output.textures_delta.free.iter().copied().map(id_json).collect();
     output.textures_delta.clear();
     emit(json!({"type":"frame","id":id,"epoch":epoch,"size":size,"url":tab.address,"title":tab.page.title,
-        "set":set,"free":free,"meshes":meshes,"loading":tab.loading,"error":tab.error}))
+        "set":set,"free":free,"meshes":meshes,"loading":tab.loading,"error":tab.error,"scroll_y":tab.offsets.get(tab.pos).copied().flatten().unwrap_or(0.)}))
 }
 fn key(name: &str) -> Option<Key> {
     Some(match name {
@@ -92,6 +92,15 @@ fn key(name: &str) -> Option<Key> {
     })
 }
 pub fn run() -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("catengine-host".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_loop)?
+        .join()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "CatEngine host thread panicked"))?
+}
+
+fn run_loop() -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<Command>(128);
     std::thread::spawn(move || {
         let input=io::stdin(); let mut input=input.lock();
@@ -107,6 +116,7 @@ pub fn run() -> io::Result<()> {
     let mut app=App::start(&ctx);
     app.tabs.clear();
     let mut size=[1024,720];
+    let mut color_scheme=crate::css::ColorScheme::Light;
     let mut active: Option<u64>=None;
     let mut epoch=0;
     let mut dirty=false;
@@ -119,7 +129,8 @@ pub fn run() -> io::Result<()> {
         let wait=if dirty || follow_up>0 {Duration::from_millis(16)} else if app.tabs.iter().any(|t|t.loading || (active==Some(t.id) && t.js.is_some())) {Duration::from_millis(32)} else {Duration::from_millis(250)};
         match rx.recv_timeout(wait) {
             Ok(Command::Quit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-            Ok(Command::Show{id,url,live,epoch:e,history})=>{
+            Ok(Command::Show{id,url,live,epoch:e,history,color_scheme:scheme})=>{
+                color_scheme=crate::css::ColorScheme::from_name(&scheme);
                 active=None;epoch=e;events.clear();events.push(Event::PointerGone);events.push(Event::ModifiersChanged(Modifiers::default()));modifiers=Modifiers::default();
                 app.tabs.retain(|t|live.contains(&t.id));
                 if !url.is_empty() && live.len()<=512 && live.contains(&id) && url_ok(&url) {
@@ -143,6 +154,11 @@ pub fn run() -> io::Result<()> {
                     }
                     active=Some(id);
                     app.tabs[app.active].epoch=epoch;
+                    let viewport=ctx.viewport_rect().size();
+                    crate::render::layout::reflow(
+                        &mut app.tabs[app.active].page,
+                        crate::css::Viewport::new(viewport.x,viewport.y).with_color_scheme(color_scheme),
+                    );
                     app.tabs[app.active].start_remote_js_if_needed(&ctx);
                     dirty=true;follow_up=2;
                     if !matches!(history.as_str(),"push_state"|"replace_state") {
@@ -156,7 +172,7 @@ pub fn run() -> io::Result<()> {
                 if next!=size{size=next;dirty=true;follow_up=2;}
             },
             Ok(Command::Reload)=>{if active.is_some(){let u=app.tabs[app.active].address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}},
-            Ok(Command::Input{epoch:e,kind,x,y,button,down,key:name,text,ctrl,shift,alt})=>{
+            Ok(Command::Input{epoch:e,kind,x,y,button,down,key:name,text,ctrl,shift,alt,repeat,delta_x,delta_y})=>{
                 if e!=epoch || active.is_none() {continue}
                 if events.len()>256 {continue}
                 modifiers=Modifiers{ctrl,command:ctrl,shift,alt,..Default::default()};
@@ -166,9 +182,18 @@ pub fn run() -> io::Result<()> {
                     "move"=>{events.retain(|ev|!matches!(ev,Event::PointerMoved(_)));events.push(Event::PointerMoved(p));},
                     "button"=>events.push(Event::PointerButton{pos:p,button:match button{1=>egui::PointerButton::Middle,2=>egui::PointerButton::Secondary,_=>egui::PointerButton::Primary},pressed:down,modifiers}),
                     "leave"=>events.push(Event::PointerGone),
-                    "wheel"=>events.push(Event::MouseWheel{unit:egui::MouseWheelUnit::Point,phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Wheel,delta:Vec2::new(x.clamp(-800.,800.),y.clamp(-800.,800.)),modifiers}),
-                    "key"=>if let Some(k)=key(&name){events.push(Event::Key{key:k,physical_key:None,pressed:down,repeat:false,modifiers})},
-                    "text"=>if text.len()<=4096 && !text.chars().any(char::is_control){events.push(Event::Text(text))},
+                    "wheel"=>{
+                        // A wheel can be the first event after a tab switch. Supply
+                        // the actual pointer location before delivering its delta.
+                        if delta_x.is_some()||delta_y.is_some(){events.push(Event::PointerMoved(p));}
+                        events.push(Event::MouseWheel{unit:egui::MouseWheelUnit::Point,phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Wheel,delta:Vec2::new(delta_x.unwrap_or(x).clamp(-1600.,1600.),delta_y.unwrap_or(y).clamp(-1600.,1600.)),modifiers});
+                    },
+                    "key"=>if let Some(k)=key(&name){
+                        if down&&ctrl&&k==Key::C{events.push(Event::Copy)}
+                        else if down&&ctrl&&k==Key::X{events.push(Event::Cut)}
+                        else{events.push(Event::Key{key:k,physical_key:None,pressed:down,repeat,modifiers})}
+                    },
+                    "text"=>if text.len()<=4096{let text:String=text.chars().filter(|c|!c.is_control()||matches!(c,'\n'|'\t')).collect();if !text.is_empty(){events.push(Event::Text(text));}},
                     _=>{}
                 }
                 dirty=true;follow_up=if kind=="wheel" {10} else {2};
@@ -197,7 +222,7 @@ pub fn run() -> io::Result<()> {
                 let tab_epoch=t.epoch;
                 let before=t.address.clone();
                 let is_active=active==Some(id);
-                t.receive(job,msg,&ctx,is_active);
+                t.receive(job,msg,&ctx,is_active,color_scheme);
                 if is_active {
                     dirty=true;follow_up=2;
                     if before!=t.address {emit(json!({"type":"address","id":id,"epoch":tab_epoch,"url":t.address,"replace":true}))?;}
@@ -210,32 +235,89 @@ pub fn run() -> io::Result<()> {
         last=Instant::now();
         let tab=&mut app.tabs[app.active];
         let mut link=None;
+        let mut media=None;
         let mut reload=false;
         let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(size[0] as f32,size[1] as f32))),events:std::mem::take(&mut events),..Default::default()};
         let output=ctx.run_ui(raw, |ui|{
             tab.script_panel(ui,&ctx);
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(12.)).show(ui,|ui|{
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(0.)).show(ui,|ui|{
                 ui.visuals_mut().override_text_color=Some(Color32::from_rgb(28,30,34));
-                let mut area=egui::ScrollArea::vertical().id_salt(tab.job).auto_shrink([false,false]);
+                ui.spacing_mut().scroll=egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll.bar_width=10.;
+                let mut area=egui::ScrollArea::vertical().id_salt(tab.job).auto_shrink([false,false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
                 if let Some(y)=tab.restore.take(){area=area.vertical_scroll_offset(y);}
-                let out=area.show(ui,|ui|{
+                let viewport=ui.available_rect_before_wrap();
+                let out=ui.allocate_ui_with_layout(egui::vec2((viewport.width()-12.).max(1.),viewport.height()),egui::Layout::top_down(egui::Align::Min),|ui|area.show(ui,|ui|{
                     if let Some(err)=&tab.error {
                         ui.heading("Не удалось открыть страницу");ui.label(err);
                         if ui.button("Повторить").clicked(){reload=true}
                     } else if tab.page.url.is_empty() {
                         ui.label("Загрузка…");
                     } else {
-                        let mut v=paint::View{event:None,interactive:tab.js.as_ref().is_some_and(|s|!s.busy),textures:&tab.textures,query:"",target:tab.fragment.take(),clicked:None,matches:0,selected:0,seek:false};
+                        let mut v=paint::View{event:None,interactive:tab.js.as_ref().is_some_and(|s|!s.busy),textures:&tab.textures,query:"",target:tab.fragment.take(),clicked:None,media:None,matches:0,selected:0,seek:false};
                         v.show(ui,&mut tab.page);if v.clicked.is_some(){link=v.clicked}
+                        if v.media.is_some(){media=v.media}
                         if let (Some(event),Some(js))=(v.event,&mut tab.js){js.click(event);}
                     }
-                });
-                if let Some(offset)=tab.offsets.get_mut(tab.pos){*offset=Some(out.state.clamped_offset().y);}
+                })).inner;
+                let offset=out.state.clamped_offset().y;
+                if let Some(saved)=tab.offsets.get_mut(tab.pos){*saved=Some(offset);}
+                // Use a viewport-fixed scrollbar. A document with overflowing
+                // boxes must not push the vertical track beyond the canvas.
+                let height=viewport.height().max(1.);
+                let maximum=(out.content_size.y-out.inner_rect.height()).max(0.);
+                if maximum>0.5{
+                    let track=Rect::from_min_max(Pos2::new(ctx.viewport_rect().right()-12.,viewport.top()),Pos2::new(ctx.viewport_rect().right(),viewport.bottom()));
+                    let thumb_height=(height*height/out.content_size.y.max(height)).clamp(22_f32.min(height),height);
+                    let travel=(height-thumb_height).max(1.);
+                    let thumb_top=track.top()+travel*(offset/maximum).clamp(0.,1.);
+                    let thumb=Rect::from_min_size(Pos2::new(track.left()+2.,thumb_top),Vec2::new(8.,thumb_height));
+                    let response=ui.interact(track,egui::Id::unique(("page-scrollbar",tab.job)),egui::Sense::click_and_drag());
+                    if let Some(pointer)=response.interact_pointer_pos(){
+                        if response.drag_started()||response.clicked(){
+                            tab.scroll_drag_offset=Some(if thumb.contains(pointer){pointer.y-thumb.top()}else{thumb_height/2.});
+                        }
+                        if response.dragged()||response.clicked()||response.drag_started(){
+                            let grab=tab.scroll_drag_offset.unwrap_or(thumb_height/2.);
+                            tab.restore=Some(((pointer.y-track.top()-grab)/travel).clamp(0.,1.)*maximum);
+                        }
+                    }
+                    if response.drag_stopped(){tab.scroll_drag_offset=None;}
+                    let painter=ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::unique("page-scrollbar")));
+                    painter.rect_filled(track,0.,Color32::from_gray(246));
+                    painter.rect_filled(thumb,4.,Color32::from_gray(if response.hovered()||response.dragged(){128}else{174}));
+                }else{tab.scroll_drag_offset=None;}
+
             });
         });
+        for command in &output.platform_output.commands{
+            if let egui::OutputCommand::CopyText(text)=command{
+                emit(json!({"type":"clipboard","id":id,"epoch":epoch,"text":text.chars().take(8192).collect::<String>()}))?;
+            }
+        }
         send_frame(&ctx,output,id,epoch,size,tab)?;
+        if let Some((url,video))=media&&crate::javascript::media_allowed(&tab.page.media_csp,&tab.page.url,&url){emit(json!({"type":"media","id":id,"epoch":epoch,"url":url,"video":video}))?;}
         if let Some(url)=link.filter(|u|url_ok(u)){emit(json!({"type":"navigate","id":id,"epoch":epoch,"url":url,"newTab":modifiers.command}))?;}
         if reload {let u=tab.address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Command;
+
+    #[test]
+    fn show_command_accepts_color_scheme_and_defaults_legacy_messages() {
+        let themed:Command=serde_json::from_str(
+            r#"{"type":"show","id":1,"url":"https://example.org/","live":[1],"epoch":2,"color_scheme":"dark"}"#
+        ).unwrap();
+        assert!(matches!(themed,Command::Show{color_scheme,..} if color_scheme=="dark"));
+
+        let legacy:Command=serde_json::from_str(
+            r#"{"type":"show","id":1,"url":"https://example.org/","live":[1],"epoch":2}"#
+        ).unwrap();
+        assert!(matches!(legacy,Command::Show{color_scheme,..} if color_scheme.is_empty()));
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "MeowBrowser"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 description = "Лёгкий браузер на Rust со своим движком"
 license = "GPL-3.0-only"
@@ -19,7 +19,7 @@ eframe = { version = "0.38", optional = true, default-features = false, features
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "brotli"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 encoding_rs = "0.8"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
 # Разбор и склейка URL
 url = "2"
 httpdate = "1.0"
@@ -32,6 +32,13 @@ dirs = { version = "7", optional = true }
 resvg = { version = "0.51.0", default-features = false }
 csscolorparser = "0.9.2"
 cookie = "0.18.4"
+sha2 = "0.11.3"
+dom_query = { version = "0.30.0", default-features = false }
+cssparser = "0.38.0"
+selectors = "0.41.0"
+precomputed-hash = "0.1.1"
+html5ever = "0.40.1"
+getrandom = "0.4.4"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

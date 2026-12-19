@@ -1,5 +1,5 @@
 // Evaluated once per document. Only JSON crosses the renderer boundary.
-((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[]) => {
+((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument) => {
   // QuickJS builds used by older packaged runtimes do not expose every ES2022
   // helper. Install small spec-compatible fallbacks before page code runs.
   if (!Array.prototype.at) Object.defineProperty(Array.prototype,"at",{
@@ -26,7 +26,62 @@
   if (!Object.hasOwn) Object.defineProperty(Object,"hasOwn",{
     configurable:true,writable:true,value(object,key){return Object.prototype.hasOwnProperty.call(object,key)}
   });
+  const alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  globalThis.btoa=value=>{
+    const input=String(value);let output="";
+    for(let i=0;i<input.length;i+=3){
+      const a=input.charCodeAt(i),b=input.charCodeAt(i+1)||0,c=input.charCodeAt(i+2)||0;
+      if(a>255||b>255||c>255)throw new DOMException("Invalid character","InvalidCharacterError");
+      output+=alphabet[a>>2]+alphabet[((a&3)<<4)|(b>>4)]+(i+1<input.length?alphabet[((b&15)<<2)|(c>>6)]:"=")+(i+2<input.length?alphabet[c&63]:"=");
+    }return output;
+  };
+  globalThis.atob=value=>{
+    const input=String(value).replace(/[\t\n\f\r ]/g,"");
+    if(input.length%4===1||!/^[A-Za-z0-9+/]*={0,2}$/.test(input)||input.includes("=")&&input.length%4!==0)throw new DOMException("Invalid base64","InvalidCharacterError");
+    let out="",bits=0,count=0;
+    for(const c of input.replace(/=+$/,"")){bits=(bits<<6)|alphabet.indexOf(c);count+=6;if(count>=8){count-=8;out+=String.fromCharCode((bits>>count)&255)}}
+    return out;
+  };
+  globalThis.TextEncoder=class TextEncoder{
+    get encoding(){return "utf-8"}
+    encode(value=""){const out=[];for(const c of String(value)){let n=c.codePointAt(0);if(n>=0xd800&&n<=0xdfff)n=0xfffd;if(n<=127)out.push(n);else if(n<=2047)out.push(192|(n>>6),128|(n&63));else if(n<=65535)out.push(224|(n>>12),128|((n>>6)&63),128|(n&63));else out.push(240|(n>>18),128|((n>>12)&63),128|((n>>6)&63),128|(n&63));}return Uint8Array.from(out)}
+    encodeInto(value,destination){let read=0,written=0;for(const c of String(value)){const bytes=this.encode(c);if(written+bytes.length>destination.length)break;destination.set(bytes,written);written+=bytes.length;read+=c.length}return {read,written}}
+  };
+  globalThis.TextDecoder=class TextDecoder{
+    constructor(label="utf-8",options={}){if(!["utf-8","utf8","unicode-1-1-utf-8"].includes(String(label).trim().toLowerCase()))throw RangeError("Unsupported encoding");this.fatal=!!options.fatal;this.ignoreBOM=!!options.ignoreBOM;this.pending=[];this.started=false}
+    get encoding(){return "utf-8"}
+    decode(input=new Uint8Array(),options={}){
+      const bytes=ArrayBuffer.isView(input)?new Uint8Array(input.buffer,input.byteOffset,input.byteLength):new Uint8Array(input);
+      const data=this.pending.concat(Array.from(bytes));this.pending=[];let result="";
+      const invalid=()=>{if(this.fatal)throw TypeError("Invalid UTF-8");result+="\ufffd"};
+      for(let i=0;i<data.length;){
+        const a=data[i++];if(a<128){result+=String.fromCharCode(a);continue}
+        const size=a>=194&&a<=223?2:a>=224&&a<=239?3:a>=240&&a<=244?4:0;
+        if(!size){invalid();continue}
+        let code=a&((1<<(7-size))-1),valid=true;
+        for(let j=1;j<size;j++){
+          if(i>=data.length){if(options.stream){this.pending=data.slice(i-j);valid=false;break}invalid();valid=false;break}
+          const b=data[i];
+          if((b&192)!==128||j===1&&(a===224&&b<160||a===237&&b>=160||a===240&&b<144||a===244&&b>=144)){invalid();valid=false;break}
+          code=(code<<6)|(b&63);i++;
+        }
+        if(valid)result+=String.fromCodePoint(code);
+      }
+      if(!this.started&&result){this.started=true;if(!this.ignoreBOM&&result.charCodeAt(0)===0xfeff)result=result.slice(1)}
+      if(!options.stream){this.pending=[];this.started=false}return result;
+    }
+  };
+  globalThis.crypto={
+    getRandomValues(array){
+      if(!ArrayBuffer.isView(array)||array instanceof DataView||array instanceof Float32Array||array instanceof Float64Array)throw TypeError("Expected an integer TypedArray");
+      if(array.byteLength>65536)throw new DOMException("Random byte limit","QuotaExceededError");
+      const data=randomBytes(array.byteLength);if(data.length!==array.byteLength)throw new DOMException("Random generator unavailable","OperationError");
+      new Uint8Array(array.buffer,array.byteOffset,array.byteLength).set(data);return array;
+    },
+    randomUUID(){const b=this.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;const h=Array.from(b,v=>v.toString(16).padStart(2,"0")).join("");return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-")}
+  };
   const logs = [], ids = new WeakMap();
+  const darkColorScheme=String(colorScheme).toLowerCase()==="dark";
   const stringify=JSON.stringify.bind(JSON);
   let serial = 0, activeButtons = new Map();
   const networkQueue = [], networkPending = new Map();
@@ -82,23 +137,24 @@
   function reportError(error){log("JavaScript:",error?.message||error)}
   function safely(fn){try{return fn()}catch(error){if(!recoverErrors)throw error;reportError(error)}}
   class Events {
-    #listeners = new Map();
+    #listeners = null;
     addEventListener(name, fn, opts) {
       if(typeof fn!=="function"&&typeof fn?.handleEvent!=="function")return;
       name=String(name);const capture=typeof opts==="boolean"?opts:!!opts?.capture;
+      this.#listeners??=new Map();
       if(!this.#listeners.has(name))this.#listeners.set(name,[]);
       const listeners=this.#listeners.get(name);
       if(!listeners.some(item=>item.fn===fn&&item.capture===capture))listeners.push({fn,capture,once:!!opts?.once});
     }
     removeEventListener(name, fn, opts){
       const capture=typeof opts==="boolean"?opts:!!opts?.capture;
-      const listeners=this.#listeners.get(String(name));
+      const listeners=this.#listeners?.get(String(name));
       if(listeners)this.#listeners.set(String(name),listeners.filter(item=>item.fn!==fn||item.capture!==capture));
     }
     #invoke(e,capture){
       const current=this===win?globalThis:this;
       e.currentTarget=current;
-      for(const item of [...(this.#listeners.get(e.type)||[])]){
+      for(const item of [...(this.#listeners?.get(e.type)||[])]){
         if(item.capture!==capture||e.immediateStopped)continue;
         if(item.once)this.removeEventListener(e.type,item.fn,capture);
         safely(()=>typeof item.fn==="function"?item.fn.call(current,e):item.fn.handleEvent(e));
@@ -180,7 +236,7 @@
       const kind=selector[i++];
       if(kind==="#"||kind==="."){
         const m=selector.slice(i).match(/^[\w-]+/);if(!m)return false;i+=m[0].length;
-        if(kind==="#"?el.id!==m[0]:!el.classList.contains(m[0]))return false;
+        if(kind==="#"?el.id!==m[0]:!el.className.split(/\s+/).includes(m[0]))return false;
       }else if(kind==="["){
         const end=selector.indexOf("]",i);if(end<0)return false;
         const raw=selector.slice(i,end).trim();i=end+1;
@@ -223,9 +279,12 @@
     }
     return !!tag||selector.length>0;
   }
-  function matches(el,selector){
-    const groups=splitSelector(String(selector),c=>c===",");
-    return groups.some(group=>{
+  const selectorCache=new Map();
+  function selectorParts(selector){
+    selector=String(selector);
+    if(selector.length>4096)return [];
+    if(selectorCache.has(selector))return selectorCache.get(selector);
+    const groups=splitSelector(selector,c=>c===",").map(group=>{
       const parts=[],relations=[];let token="",brackets=0,parens=0,quote="",pending=null;
       const flush=()=>{
         if(!token.trim())return;
@@ -243,7 +302,13 @@
         }else token+=c;
       }
       flush();
-      if(!parts.length||relations.length!==parts.length-1)return false;
+      return {parts,relations};
+    }).filter(({parts,relations})=>parts.length&&relations.length===parts.length-1);
+    if(selectorCache.size>=256)selectorCache.clear();
+    selectorCache.set(selector,groups);return groups;
+  }
+  function matches(el,selector){
+    return selectorParts(selector).some(({parts,relations})=>{
       const visit=(node,index)=>{
         if(!(node instanceof Element)||!compoundMatches(node,parts[index]))return false;
         if(index===0)return true;
@@ -342,10 +407,13 @@
       super();this.localName=String(tag).toLowerCase();this.tagName=this.localName.toUpperCase();
       this.attrs=Object.assign(Object.create(null),attrs);this.childNodes=new NodeList();this.parentNode=null;
       ids.set(this,++serial);
-      this.style=styleFor(this);
+    }
+    get style(){return this._style??=styleFor(this)}
+    get classList(){
+      if(this._classList)return this._classList;
       const node=this;
       const names=()=>new Set(this.className.split(/\s+/).filter(Boolean));
-      this.classList={
+      return this._classList={
         contains:k=>names().has(k),
         item:i=>[...names()][Number(i)]??null,
         replace:(old,next)=>{const set=names();if(!set.delete(old))return false;set.add(next);this.className=[...set].join(" ");return true},
@@ -389,7 +457,7 @@
     get nodeType(){return 1} get nodeName(){return this.tagName}
     get dataset(){return new Proxy({}, {get:(_,k)=>this.getAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase())),set:(_,k,v)=>{this.setAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase()),v);return true},deleteProperty:(_,k)=>{this.removeAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase()));return true}})}
     get innerHTML(){return this.childNodes.map(n=>n instanceof Text?escapeHTML(n.textContent):n.outerHTML).join("")}
-    set innerHTML(v){this.replaceChildren(...parseFragment(String(v??"")))}
+    set innerHTML(v){this.replaceChildren(...parseFragment(String(v??""),this))}
     get outerHTML(){const attrs=Object.entries(this.attrs).map(([k,v])=>" "+k+"=\""+escapeHTML(String(v)).replaceAll("\"","&quot;")+"\"").join("");return "<"+this.localName+attrs+">"+(voidElements.has(this.localName)?"":this.innerHTML+"</"+this.localName+">")}
     getAttribute(k){return this.attrs[String(k).toLowerCase()]??null}
     hasAttribute(k){return this.getAttribute(k)!==null}
@@ -442,8 +510,8 @@
     getElementsByTagName(tag){tag=String(tag).toLowerCase();return HTMLCollection.from([...this.descendants()].filter(n=>tag==="*"||n.localName===tag))}
     getElementsByClassName(names){const wanted=String(names).trim().split(/\s+/).filter(Boolean);return HTMLCollection.from([...this.descendants()].filter(n=>wanted.every(c=>n.classList.contains(c))))}
     querySelectorAll(s){return NodeList.from([...this.descendants()].filter(n=>matches(n,s)))}
-    querySelector(s){return this.querySelectorAll(s)[0]||null}
-    insertAdjacentHTML(position,html){const nodes=parseFragment(String(html));if(position==="beforeend")this.append(...nodes);else if(position==="afterbegin")this.prepend(...nodes);else if(position==="beforebegin")this.before(...nodes);else if(position==="afterend")this.after(...nodes);else throw TypeError("Invalid position")}
+    querySelector(s){for(const n of this.descendants())if(matches(n,s))return n;return null}
+    insertAdjacentHTML(position,html){const nodes=parseFragment(String(html),["beforebegin","afterend"].includes(position)?this.parentElement:this);if(position==="beforeend")this.append(...nodes);else if(position==="afterbegin")this.prepend(...nodes);else if(position==="beforebegin")this.before(...nodes);else if(position==="afterend")this.after(...nodes);else throw TypeError("Invalid position")}
     focus(){doc.activeElement=this;this.dispatchEvent(new Event("focus"))}
     blur(){if(doc.activeElement===this)doc.activeElement=doc.body;this.dispatchEvent(new Event("blur"))}
     click(){if(!this.disabled)this.dispatchEvent(new MouseEvent("click",{bubbles:true,cancelable:true}))}
@@ -520,39 +588,9 @@
   }
   const voidElements=new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
   function escapeHTML(text){return String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")}
-  function decodeHTML(text){
-    const names={amp:"&",lt:"<",gt:">",quot:'"',apos:"'",nbsp:"\u00a0",copy:"©",reg:"®",hellip:"…",mdash:"—",ndash:"–"};
-    return String(text).replace(/&(#(?:x[\da-f]+|\d+)|[a-z][a-z0-9]*);/gi,(match,name)=>{
-      if(name[0]==="#"){const n=name[1].toLowerCase()==="x"?parseInt(name.slice(2),16):Number(name.slice(1));return n>0&&n<=0x10ffff&&!(n>=0xd800&&n<=0xdfff)?String.fromCodePoint(n):"\ufffd"}return names[name]??match;
-    });
-  }
-  function parseFragment(html){
-    const root=new DocumentFragment(),stack=[root];
-    const source=String(html),tokens=/<(?:!--[\s\S]*?--|\/?[A-Za-z](?:[^"'<>]|"[^"]*"|'[^']*')*)>|[^<]+|</g;
-    for(let match;(match=tokens.exec(source));){
-      const token=match[0];
-      if(token.startsWith("<!--")){stack.at(-1).appendChild(new Comment(token.slice(4,-3)));continue}
-      if(token.startsWith("</")){
-        const name=(token.match(/^<\/\s*([\w-]+)/)||[])[1]?.toLowerCase();
-        if(name){for(let i=stack.length-1;i>0;i--)if(stack[i].localName===name){stack.length=i;break}}
-      }else if(/^<[A-Za-z]/.test(token)){
-        const tag=(token.match(/^<([\w-]+)/)||[])[1];if(!tag)continue;
-        const lower=tag.toLowerCase();
-        if(stack.at(-1).localName===lower&&["p","li","option","dt","dd","td","th","tr"].includes(lower))stack.pop();
-        const namespace=lower==="svg"||stack.at(-1).namespaceURI===svgNamespace?svgNamespace:htmlNamespace;
-        const el=createElement(tag,{},namespace);
-        const tail=token.slice(tag.length+1,-1);
-        for(const attr of tail.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)){
-          const key=attr[1].toLowerCase();el.setAttribute(key,decodeHTML(attr[2]??attr[3]??attr[4]??""));
-        }
-        stack.at(-1).appendChild(el);
-        if(["script","style","textarea","title"].includes(lower)){
-          const close=new RegExp("</"+lower+"\\s*>","ig");close.lastIndex=tokens.lastIndex;const end=close.exec(source);
-          const data=source.slice(tokens.lastIndex,end?.index??source.length);el.appendChild(new Text(lower==="script"||lower==="style"?data:decodeHTML(data)));
-          tokens.lastIndex=end?close.lastIndex:source.length;
-        }else if(!voidElements.has(lower)&&!(namespace===svgNamespace&&token.endsWith("/>")))stack.push(el);
-      }else stack.at(-1).appendChild(new Text(decodeHTML(token)));
-    }
+  function parseFragment(html,context){
+    const root=inflate({children:JSON.parse(parseHTML(html,context?.localName||"body",context?.namespaceURI===svgNamespace))},context?.namespaceURI||htmlNamespace);
+    for(const script of root.getElementsByTagName("script"))insertedScripts.add(script);
     return [...root.childNodes];
   }
   function inflate(raw,namespace=htmlNamespace){
@@ -564,12 +602,15 @@
           const entry=child.Element,ns=entry.tag==="svg"?svgNamespace:inherited;
           const node=createElement(entry.tag,entry.attrs,ns);
           node.parentNode=parent;parent.childNodes.push(node);pending.push([entry,node,ns]);
-        }else{const node=new Text(child.Text);node.parentNode=parent;parent.childNodes.push(node)}
+        }else{const node=child.Comment!==undefined?new Comment(child.Comment):new Text(child.Text);node.parentNode=parent;parent.childNodes.push(node)}
       }
     }
     return root;
   }
   const doc=globalThis.document=inflate(JSON.parse(input));
+  globalThis.DOMParser=class DOMParser{
+    parseFromString(input,type){if(type!=="text/html")throw TypeError("Unsupported document type");const raw=JSON.parse(parseDocument(String(input)));if(!raw.children)throw RangeError("Document size limit");const parsed=inflate(raw);Object.defineProperties(parsed,{body:{get:()=>parsed.querySelector("body")},head:{get:()=>parsed.querySelector("head")},documentElement:{get:()=>parsed.querySelector("html")},title:{get:()=>parsed.querySelector("title")?.textContent||""}});parsed.getElementById=id=>{for(const n of parsed.descendants())if(n.id===String(id))return n;return null};return parsed}
+  };
   doc.createElement=tag=>createElement(tag);
   doc.createElementNS=(namespace,tag)=>createElement(tag,{},String(namespace||""));
   doc.createDocumentFragment=()=>new DocumentFragment();
@@ -577,7 +618,7 @@
   doc.createComment=s=>new Comment(s);
   doc.importNode=(node,deep=false)=>node.cloneNode(deep);
   doc.adoptNode=node=>{node.remove();return node};
-  doc.getElementById=id=>[...doc.descendants()].find(x=>x.id===String(id))||null;
+  doc.getElementById=id=>{id=String(id);for(const node of doc.descendants())if(node.id===id)return node;return null};
   doc.getElementsByName=name=>NodeList.from([...doc.descendants()].filter(x=>x.name===String(name)));
   doc.createEvent=type=>type==="MouseEvent"?new MouseEvent(""):new Event("");
   Event.prototype.initEvent=function(type,bubbles=false,cancelable=false){this.type=String(type);this.bubbles=!!bubbles;this.cancelable=!!cancelable};
@@ -635,7 +676,6 @@
   function cssMediaMatches(query){
     const q=String(query||"").trim().toLowerCase();if(!q||q==="all"||q==="screen")return true;
     if(/\bprint\b/.test(q)&&! /\bscreen\b/.test(q))return false;
-    // CatEngine defaults to light color scheme and no reduced-motion request.
     // Do not report an unknown preference query as a match: that made pages
     // incorrectly assume the user had requested reduced motion.
     if(/prefers-reduced-motion:\s*reduce/.test(q))return false;
@@ -646,7 +686,8 @@
     const max=q.match(/\(max-width:\s*([\d.]+)px\)/);if(max&&innerWidth>Number(max[1]))return false;
     const minH=q.match(/\(min-height:\s*([\d.]+)px\)/);if(minH&&innerHeight<Number(minH[1]))return false;
     const maxH=q.match(/\(max-height:\s*([\d.]+)px\)/);if(maxH&&innerHeight>Number(maxH[1]))return false;
-    if(/prefers-color-scheme:\s*dark/.test(q))return false;
+    if(/prefers-color-scheme:\s*dark/.test(q))return darkColorScheme;
+    if(/prefers-color-scheme:\s*light/.test(q))return !darkColorScheme;
     return true;
   }
   function cssSupports(query){
@@ -839,32 +880,21 @@
     };
   }
   if(typeof globalThis.URL==="undefined"){
-    const normalizePath=path=>{
-      const stack=[];for(const part of String(path||"/").split("/")){if(!part||part===".")continue;if(part==="..")stack.pop();else stack.push(part)}
-      return "/"+stack.join("/")+(String(path).endsWith("/")&&stack.length?"/":"");
-    };
-    const resolveUrl=(input,base)=>{
-      let value=String(input).trim();if(/^[a-z][\w+.-]*:/i.test(value))return value;
-      const b=String(base||location.href),m=b.match(/^([a-z][\w+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
-      if(!m)return value;
-      const origin=m[1]+"//"+m[2],protocol=m[1];
-      if(value.startsWith("//"))return protocol+value;
-      const path=m[3]||"/",search=m[4]||"";
-      if(value.startsWith("#"))return origin+path+search+value;
-      if(value.startsWith("?"))return origin+path+value;
-      const hash=value.indexOf("#"),fragment=hash>=0?value.slice(hash):"";if(hash>=0)value=value.slice(0,hash);
-      const query=value.indexOf("?"),nextSearch=query>=0?value.slice(query):"";if(query>=0)value=value.slice(0,query);
-      const nextPath=value.startsWith("/")?normalizePath(value):normalizePath(path.slice(0,path.lastIndexOf("/")+1)+value);
-      return origin+nextPath+nextSearch+fragment;
-    };
     globalThis.URL=class URL {
-      constructor(input,base){this.href=resolveUrl(input,base)}
-      _parts(){const m=this.href.match(/^([a-z][\w+.-]*:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i)||[];const authority=m[2]||"";const host=authority.replace(/^.*@/,"");const ipv6=host.startsWith("[");const hostname=ipv6?(host.match(/^\[[^\]]+\]/)||[host])[0]:(host.split(":")[0]||"");const port=ipv6?host.slice(host.indexOf("]")+2):host.includes(":")?host.slice(host.lastIndexOf(":")+1):"";return {protocol:m[1]||"",host,hostname,port,pathname:m[3]||"",search:m[4]||"",hash:m[5]||"",origin:authority?(m[1]+"//"+authority):"null"}}
-      get origin(){return this._parts().origin} get protocol(){return this._parts().protocol} get host(){return this._parts().host} get hostname(){return this._parts().hostname} get port(){return this._parts().port} get pathname(){return this._parts().pathname} get search(){return this._parts().search} get hash(){return this._parts().hash}
-      set search(v){const p=this._parts();this.href=p.origin+p.pathname+(String(v).startsWith("?")?v:String(v)?"?"+v:"")+p.hash}
-      set hash(v){const p=this._parts();this.href=p.origin+p.pathname+p.search+(String(v).startsWith("#")?v:String(v)?"#"+v:"")}
-      get searchParams(){return new globalThis.URLSearchParams(this.search)} toString(){return this.href} toJSON(){return this.href}
-    };
+      constructor(input,base){this._set(input,base===undefined?"":String(base))}
+      _set(input,base=""){const result=resolveURL(String(input),base);if(!result)throw TypeError("Invalid URL");this._parts=JSON.parse(result);this._params=null}
+      get href(){return this._parts.href} set href(value){this._set(value)}
+      get origin(){return this._parts.origin}
+      get protocol(){return this._parts.protocol} get host(){return this._parts.host} get hostname(){return this._parts.hostname} get port(){return this._parts.port}
+      get username(){return this._parts.username} get password(){return this._parts.password}
+      get pathname(){return this._parts.pathname} set pathname(value){this._set(this.origin+String(value).replace(/^\/?/,"/")+this.search+this.hash)}
+      get search(){return this._parts.search} set search(value){const prefix=this.href.split(/[?#]/)[0];this._set(prefix+(value?"?"+String(value).replace(/^\?/,""):"")+this.hash)}
+      get hash(){return this._parts.hash} set hash(value){this._set(this.href.split("#")[0]+(value?"#"+String(value).replace(/^#/,""):""))}
+      get searchParams(){if(!this._params){const params=new URLSearchParams(this.search);for(const method of ["append","delete","set","sort"]){const original=params[method];params[method]=(...args)=>{original.apply(params,args);this.search=params.toString();this._params=params}}this._params=params}return this._params}
+      toString(){return this.href} toJSON(){return this.href}
+      static canParse(input,base){try{new URL(input,base);return true}catch{return false}}
+      static parse(input,base){try{return new URL(input,base)}catch{return null}}
+    }
   }
   class Headers {
     constructor(init={}){this._values=new Map();if(init instanceof Headers){for(const [k,v] of init)this.append(k,v)}else if(Array.isArray(init)){for(const pair of init)this.append(pair[0],pair[1])}else if(init&&typeof init==="object"){for(const [k,v] of Object.entries(init))this.append(k,v)}}
@@ -998,10 +1028,10 @@
   globalThis.isSecureContext=location.protocol==="https:";
   function pack(root){
     const result={tag:root.localName,attrs:Object.assign(Object.create(null),root.attrs),children:[]};
-    const pending=[[root,result,0]];let count=0;
+    const pending=[[root,result,0]];let count=1,truncated=false;
     while(pending.length){
       const [el,snapshot,depth]=pending.pop();
-      if(depth>32||++count>5000)throw Error("DOM snapshot limit exceeded");
+      if(depth>=38){if(el.childNodes.length)truncated=true;continue}
       delete snapshot.attrs["data-meow-event"];
       if(el.localName==="button"){const id=ids.get(el);activeButtons.set(id,el);snapshot.attrs["data-meow-event"]=String(id)}
       // Script text is never consumed by the native layout tree. Keeping it in
@@ -1010,10 +1040,13 @@
       for(const child of el.childNodes){
         if(child instanceof Comment)continue;
         if(child instanceof Text){snapshot.children.push({Text:child.data});continue}
+        if(count>=30000){truncated=true;continue}
+        count++;
         const next={tag:child.localName,attrs:Object.assign(Object.create(null),child.attrs),children:[]};
         snapshot.children.push({Element:next});pending.push([child,next,depth+1]);
       }
     }
+    if(truncated&&logs.at(-1)!=="DOM: nested or oversized branch omitted")log("DOM: nested or oversized branch omitted");
     return result;
   }
   documentReady=true;
@@ -1029,6 +1062,7 @@
     else if(action===-5){log("JavaScript:",networkPayload)}
     else if(action===-6){doc.currentScript=parserScripts[Number(networkPayload)]||null}
     else if(action===-7){doc.currentScript=null;doc.readyState="interactive"}
+    else if(action===-8){return !!pendingNavigation&&["visit","replace","reload"].includes(pendingNavigation.kind)}
     else {
       activeButtons=new Map();
       const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),cookie_writes:cookieWrites.splice(0,32),document_url:locationParts.href};

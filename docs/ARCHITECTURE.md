@@ -19,6 +19,9 @@ the UI WebView. In CatEngine mode, the same content region is owned by the
 separate CatEngine surface instead. Internal browser pages remain in the
 interface WebView. The files in `frontend/web/` provide the browser chrome; they
 are not the website renderer when CatEngine is selected.
+The interface passes its resolved light/dark appearance preference to CatEngine,
+which uses it for CSS `prefers-color-scheme` media queries and the isolated
+worker's `matchMedia`.
 
 On Windows Wry uses Microsoft Edge WebView2 (Chromium); on Linux it uses
 WebKitGTK; on macOS it uses WKWebView. This is the default website renderer.
@@ -40,6 +43,39 @@ its separate renderer pipeline and currently does not provide cookie/session
 parity with the platform WebView. `src/shell/inject.js` allows ordinary website
 pages rendered by the platform WebView to report navigation and keyboard events
 but does not give them the trusted browser-interface IPC commands.
+
+## CatEngine HTML and CSS components
+
+CatEngine now consumes upstream Servo ecosystem libraries through Cargo:
+[html5ever](https://github.com/servo/html5ever) (MIT/Apache-2.0) through
+dom_query's owned tree adapter, [cssparser](https://github.com/servo/rust-cssparser)
+(MPL-2.0), and [Stylo selectors](https://github.com/servo/stylo) (MPL-2.0).
+The HTML5 parser handles document construction and context-sensitive
+`innerHTML` / `insertAdjacentHTML` fragments in the isolated QuickJS worker.
+The CSS tokenizer handles declarations, rules and nested blocks; the selector
+adapter delegates structural, relational and specificity matching to Stylo.
+CatEngine continues to own computed values, layout, painting, network policy
+and JavaScript APIs. It supports bounded CSS arithmetic, responsive grid
+tracks, and content-based flex sizing. Pseudo-elements are recognized by the
+selector parser, while generated content and full interactive state styling
+remain future work. Immediate HTML refresh follows the normal navigation policy
+with a bounded redirect chain.
+
+## Windows in-app updates
+
+`src/shell/updater.rs` checks the latest stable GitHub release, accepts only a
+newer strict `MAJOR.MINOR.PATCH` version, and requires the official `setup.exe`
+asset plus GitHub's SHA-256 digest. The file is size-limited, downloaded in the
+background with progress/cancellation, and verified before it is launched.
+The browser UI exposes the release notes and installation progress through
+trusted toolbar IPC.
+
+The standalone installer has a `--meow-update` mode that validates the running
+browser path, waits for its process to exit, stages embedded binaries, and
+restores backups if replacement fails. It then relaunches the browser with a
+success or recovery flag. In-app installation is currently Windows-only; the
+published release must include an installer built with this update mode before
+the feature can update an existing installation.
 
 ## Cat choice
 
