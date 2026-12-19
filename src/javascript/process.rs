@@ -154,7 +154,7 @@ impl Job {
         };
         let source = WorkerSource {
             html: self.source.html.clone(),
-            base_url: self.source.base_url.clone(),
+            base_url: if self.source.base_url.is_empty() { self.url.clone() } else { self.source.base_url.clone() },
             scripts: self.source.scripts.clone(),
             styles: {
                 const LIMIT: usize = 512 * 1024;
@@ -182,6 +182,8 @@ impl Job {
                 selected
             },
             csp: self.source.csp.clone(),
+            cookies: crate::net::cookies::visible_for(&self.url),
+            http_only_cookies: crate::net::cookies::http_only_names_for(&self.url),
         };
         let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;
         requests.send((route, START, body)).map_err(|_| FAIL)?;
@@ -261,14 +263,49 @@ impl Job {
                         pending = false;
                         continue;
                     }
-                    let snapshot: Snapshot =
+                    let mut snapshot: Snapshot =
                         serde_json::from_slice(&packet.body[4..]).map_err(|_| "Ошибочный DOM")?;
                     let mut nodes = 0;
                     snapshot.root.visit(&mut |_| nodes += 1);
-                    if nodes > 5000 || snapshot.logs.len() > 32 || snapshot.requests.len() > 4 || snapshot.root.tag != "#document"
+                    if nodes > 5000
+                        || snapshot.logs.len() > 32
+                        || snapshot.requests.len() > 4
+                        || snapshot.cookie_writes.len() > 32
+                        || snapshot.root.tag != "#document"
                     {
                         return Err("Неверный снимок JS".into());
                     }
+                    let cookie_url = url::Url::parse(&snapshot.document_url)
+                        .ok()
+                        .filter(|url| {
+                            url::Url::parse(&self.url)
+                                .ok()
+                                .is_some_and(|document| super::same_origin(&document, url))
+                        })
+                        .map(|_| snapshot.document_url.as_str());
+                    if !snapshot.cookie_writes.is_empty() && cookie_url.is_none() {
+                        if snapshot.logs.len() < 32 {
+                            snapshot.logs.push("Cookie: document URL changed origin".into());
+                        }
+                    } else if let Some(cookie_url) = cookie_url {
+                        for write in &snapshot.cookie_writes {
+                            if let Err(error) = crate::net::cookies::set_js(cookie_url, write) {
+                                if snapshot.logs.len() < 32 {
+                                    snapshot.logs.push(format!("Cookie: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    let navigation = snapshot.navigation
+                        .and_then(|raw| match super::validate_js_navigation(raw, &self.url) {
+                            Ok(command) => Some(command),
+                            Err(error) => {
+                                if snapshot.logs.len() < 32 {
+                                    snapshot.logs.push(format!("Navigation: {error}"));
+                                }
+                                None
+                            }
+                        });
                     if !snapshot.requests.is_empty() {
                         let replies = fetch_requests(
                             &snapshot.requests,
@@ -290,6 +327,7 @@ impl Job {
                         completes_action: command != TICK,
                         page,
                         logs: snapshot.logs,
+                        navigation,
                     })) {
                         return Ok(());
                     }

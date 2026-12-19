@@ -1,5 +1,5 @@
 // Evaluated once per document. Only JSON crosses the renderer boundary.
-((input,address="",styleInput="[]") => {
+((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[]) => {
   // QuickJS builds used by older packaged runtimes do not expose every ES2022
   // helper. Install small spec-compatible fallbacks before page code runs.
   if (!Array.prototype.at) Object.defineProperty(Array.prototype,"at",{
@@ -27,8 +27,12 @@
     configurable:true,writable:true,value(object,key){return Object.prototype.hasOwnProperty.call(object,key)}
   });
   const logs = [], ids = new WeakMap();
+  const stringify=JSON.stringify.bind(JSON);
   let serial = 0, activeButtons = new Map();
   const networkQueue = [], networkPending = new Map();
+  const cookieWrites=[];
+  let pendingNavigation=null;
+  let documentReady=false;const insertedScripts=new WeakSet();
   let networkSerial = 0, networkTotal = 0;
   // Time comes from Rust's monotonic clock. A timer never owns a native thread.
   let now = 0, timerSerial = 0;
@@ -74,34 +78,60 @@
     logs.push(args.map(x => String(x).slice(0,256)).join(" ").slice(0,512));
   }
   globalThis.console = {log, info:log, warn:log, error:log};
-  globalThis.window = globalThis;
+  globalThis.window = globalThis;globalThis.self=globalThis;globalThis.top=globalThis;globalThis.parent=globalThis;
+  function reportError(error){log("JavaScript:",error?.message||error)}
+  function safely(fn){try{return fn()}catch(error){if(!recoverErrors)throw error;reportError(error)}}
   class Events {
     #listeners = new Map();
     addEventListener(name, fn, opts) {
-      if(typeof fn !== "function") return;
-      if(!this.#listeners.has(name)) this.#listeners.set(name,new Map());
-      this.#listeners.get(name).set(fn,!!opts?.once);
+      if(typeof fn!=="function"&&typeof fn?.handleEvent!=="function")return;
+      name=String(name);const capture=typeof opts==="boolean"?opts:!!opts?.capture;
+      if(!this.#listeners.has(name))this.#listeners.set(name,[]);
+      const listeners=this.#listeners.get(name);
+      if(!listeners.some(item=>item.fn===fn&&item.capture===capture))listeners.push({fn,capture,once:!!opts?.once});
     }
-    removeEventListener(name, fn){ this.#listeners.get(name)?.delete(fn); }
-    dispatchEvent(e) {
-      e.target ??= this;
-      e.currentTarget = this;
-      this["on"+e.type]?.call(this,e);
-      for(const [fn,once] of [...(this.#listeners.get(e.type) || [])]){
-        if(once) this.removeEventListener(e.type,fn);
-        fn.call(this,e);
+    removeEventListener(name, fn, opts){
+      const capture=typeof opts==="boolean"?opts:!!opts?.capture;
+      const listeners=this.#listeners.get(String(name));
+      if(listeners)this.#listeners.set(String(name),listeners.filter(item=>item.fn!==fn||item.capture!==capture));
+    }
+    #invoke(e,capture){
+      const current=this===win?globalThis:this;
+      e.currentTarget=current;
+      for(const item of [...(this.#listeners.get(e.type)||[])]){
+        if(item.capture!==capture||e.immediateStopped)continue;
+        if(item.once)this.removeEventListener(e.type,item.fn,capture);
+        safely(()=>typeof item.fn==="function"?item.fn.call(current,e):item.fn.handleEvent(e));
       }
-      if(e.bubbles && !e.cancelBubble) this.parentNode?.dispatchEvent(e);
+      if(!capture&&!e.immediateStopped){
+        const handler=current["on"+e.type];
+        if(typeof handler==="function"&&safely(()=>handler.call(current,e))===false)e.preventDefault();
+      }
+    }
+    dispatchEvent(e) {
+      if(!(e instanceof Event))throw TypeError("Expected an Event");
+      e.target=this===win?globalThis:this;
+      const path=[];
+      for(let parent=this.parentNode;parent;parent=parent.parentNode)path.push(parent);
+      if(path.at(-1)===doc||this===doc)path.push(win);
+      e._path=[e.target,...path.map(node=>node===win?globalThis:node)];
+      e.eventPhase=1;
+      for(let i=path.length-1;i>=0&&!e.cancelBubble;i--)path[i].#invoke(e,true);
+      if(!e.cancelBubble){e.eventPhase=2;this.#invoke(e,true);if(!e.immediateStopped)this.#invoke(e,false)}
+      if(e.bubbles){e.eventPhase=3;for(const parent of path){if(e.cancelBubble)break;parent.#invoke(e,false)}}
+      e.eventPhase=0;e.currentTarget=null;
       return !e.defaultPrevented;
     }
   }
   globalThis.EventTarget=Events;
   globalThis.Event = class Event {
-    constructor(type,opts={}){this.type=type;this.bubbles=!!opts.bubbles;this.cancelable=!!opts.cancelable;this.composed=!!opts.composed;this.defaultPrevented=false;this.timeStamp=now}
+    constructor(type,opts={}){this.type=String(type);this.target=null;this.currentTarget=null;this.eventPhase=0;this.cancelBubble=false;this.bubbles=!!opts.bubbles;this.cancelable=!!opts.cancelable;this.composed=!!opts.composed;this.defaultPrevented=false;this.timeStamp=now}
+    composedPath(){return (this._path||[]).slice()}
     preventDefault(){if(this.cancelable)this.defaultPrevented=true}
     stopPropagation(){this.cancelBubble=true}
     stopImmediatePropagation(){this.immediateStopped=true;this.cancelBubble=true}
   };
+  Object.assign(Event,{NONE:0,CAPTURING_PHASE:1,AT_TARGET:2,BUBBLING_PHASE:3});
   globalThis.CustomEvent=class CustomEvent extends Event {constructor(type,opts={}){super(type,opts);this.detail=opts.detail??null}};
   globalThis.MouseEvent=class MouseEvent extends Event {constructor(type,opts={}){super(type,opts);Object.assign(this,{button:opts.button||0,buttons:opts.buttons||0,clientX:opts.clientX||0,clientY:opts.clientY||0,screenX:opts.screenX||0,screenY:opts.screenY||0,ctrlKey:!!opts.ctrlKey,shiftKey:!!opts.shiftKey,altKey:!!opts.altKey,metaKey:!!opts.metaKey})}};
   globalThis.KeyboardEvent=class KeyboardEvent extends Event {constructor(type,opts={}){super(type,opts);Object.assign(this,{key:opts.key||"",code:opts.code||"",keyCode:opts.keyCode||0,which:opts.which||opts.keyCode||0,ctrlKey:!!opts.ctrlKey,shiftKey:!!opts.shiftKey,altKey:!!opts.altKey,metaKey:!!opts.metaKey,repeat:!!opts.repeat})}};
@@ -242,6 +272,7 @@
     });
   }
   function notifyMutation(target,type,detail={}){
+    if(!documentReady)return;
     styleVersion++;
     computedStyleCache=new WeakMap();
     const isSheetNode=node=>{
@@ -270,7 +301,32 @@
       }
     }
   }
-  class Text extends Events {
+  class Node extends Events {
+    get ownerDocument(){return this.nodeType===9?null:doc}
+    get isConnected(){return this.getRootNode()===doc}
+    getRootNode(){let node=this;while(node.parentNode)node=node.parentNode;return node}
+    contains(other){for(let node=other;node;node=node.parentNode)if(node===this)return true;return false}
+    hasChildNodes(){return !!this.childNodes?.length}
+    get parentElement(){return this.parentNode instanceof Element?this.parentNode:null}
+    isSameNode(other){return this===other}
+    cloneNode(deep=false){
+      if(this instanceof Text)return new Text(this.data);
+      if(this instanceof Comment)return new Comment(this.data);
+      const copy=this.nodeType===11?new DocumentFragment():createElement(this.localName,this.attrs,this.namespaceURI);
+      if(deep)for(const child of this.childNodes)copy.appendChild(child.cloneNode(true));
+      return copy;
+    }
+  }
+  const nodeConstants={ELEMENT_NODE:1,TEXT_NODE:3,CDATA_SECTION_NODE:4,PROCESSING_INSTRUCTION_NODE:7,
+    COMMENT_NODE:8,DOCUMENT_NODE:9,DOCUMENT_TYPE_NODE:10,DOCUMENT_FRAGMENT_NODE:11,
+    DOCUMENT_POSITION_DISCONNECTED:1,DOCUMENT_POSITION_PRECEDING:2,DOCUMENT_POSITION_FOLLOWING:4,
+    DOCUMENT_POSITION_CONTAINS:8,DOCUMENT_POSITION_CONTAINED_BY:16,DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC:32};
+  Object.assign(Node,nodeConstants);Object.assign(Node.prototype,nodeConstants);
+  globalThis.Node=Node;
+  class NodeList extends Array {item(index){return this[Number(index)]??null}}
+  class HTMLCollection extends NodeList {namedItem(name){return this.find(node=>node.id===String(name)||node.name===String(name))??null}}
+  globalThis.NodeList=NodeList;globalThis.HTMLCollection=HTMLCollection;
+  class Text extends Node {
     constructor(s){super();this._text=String(s);this.parentNode=null}
     get textContent(){return this._text}
     set textContent(value){const old=this._text;this._text=String(value??"");if(old!==this._text)notifyMutation(this,"characterData",{oldValue:old})}
@@ -281,26 +337,32 @@
     get previousSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)-1]||null}
     remove(){this.parentNode?.removeChild(this)}
   }
-  class Element extends Events {
+  class ParentNode extends Node {
     constructor(tag,attrs={}){
       super();this.localName=String(tag).toLowerCase();this.tagName=this.localName.toUpperCase();
-      this.attrs=Object.assign(Object.create(null),attrs);this.childNodes=[];this.parentNode=null;
+      this.attrs=Object.assign(Object.create(null),attrs);this.childNodes=new NodeList();this.parentNode=null;
       ids.set(this,++serial);
       this.style=styleFor(this);
+      const node=this;
       const names=()=>new Set(this.className.split(/\s+/).filter(Boolean));
       this.classList={
         contains:k=>names().has(k),
+        item:i=>[...names()][Number(i)]??null,
+        replace:(old,next)=>{const set=names();if(!set.delete(old))return false;set.add(next);this.className=[...set].join(" ");return true},
+        get value(){return node.className},
+        get length(){return names().size},
+        [Symbol.iterator]:()=>names().values(),
         add:(...keys)=>{const s=names();keys.forEach(k=>s.add(k));this.className=[...s].join(" ")},
         remove:(...keys)=>{const s=names();keys.forEach(k=>s.delete(k));this.className=[...s].join(" ")},
         toggle:(k,force)=>{const on=force===undefined?!names().has(k):!!force;this.classList[on?"add":"remove"](k);return on}
       };
     }
-    get children(){return this.childNodes.filter(n=>n instanceof Element)}
+    get children(){return HTMLCollection.from(this.childNodes.filter(n=>n instanceof Element))}
     get firstChild(){return this.childNodes[0]||null}
     get lastChild(){return this.childNodes.at(-1)||null}
     get nextSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)+1]||null}
     get previousSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)-1]||null}
-    get textContent(){return this.childNodes.map(n=>n.textContent).join("")}
+    get textContent(){return this.childNodes.filter(n=>!(n instanceof Comment)).map(n=>n.textContent).join("")}
     set textContent(v){this.replaceChildren(String(v??""))}
     get innerText(){return this.textContent}
     set innerText(v){this.textContent=v}
@@ -314,8 +376,8 @@
     get checked(){return this._checked??this.hasAttribute("checked")} set checked(v){this._checked=!!v}
     get name(){return this.getAttribute("name")||""} set name(v){this.setAttribute("name",v)}
     get type(){return this.getAttribute("type")||""} set type(v){this.setAttribute("type",v)}
-    get href(){return this.getAttribute("href")||""} set href(v){this.setAttribute("href",v)}
-    get src(){return this.getAttribute("src")||""} set src(v){this.setAttribute("src",v)}
+    get href(){const value=this.getAttribute("href");return value===null?"":new URL(value,doc.baseURI).href} set href(v){this.setAttribute("href",v)}
+    get src(){const value=this.getAttribute("src");return value===null?"":new URL(value,doc.baseURI).href} set src(v){this.setAttribute("src",v)}
     get alt(){return this.getAttribute("alt")||""} set alt(v){this.setAttribute("alt",v)}
     get placeholder(){return this.getAttribute("placeholder")||""} set placeholder(v){this.setAttribute("placeholder",v)}
     get parentElement(){return this.parentNode instanceof Element?this.parentNode:null}
@@ -324,108 +386,220 @@
     get childElementCount(){return this.children.length}
     get nextElementSibling(){const a=this.parentElement?.children||[];return a[a.indexOf(this)+1]||null}
     get previousElementSibling(){const a=this.parentElement?.children||[];return a[a.indexOf(this)-1]||null}
-    get nodeType(){return 1} get nodeName(){return this.tagName} get isConnected(){for(let p=this;p;p=p.parentNode)if(p===doc)return true;return false}
+    get nodeType(){return 1} get nodeName(){return this.tagName}
     get dataset(){return new Proxy({}, {get:(_,k)=>this.getAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase())),set:(_,k,v)=>{this.setAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase()),v);return true},deleteProperty:(_,k)=>{this.removeAttribute("data-"+String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase()));return true}})}
-    get innerHTML(){return this.childNodes.map(n=>n instanceof Text?n.textContent:n.outerHTML).join("")}
+    get innerHTML(){return this.childNodes.map(n=>n instanceof Text?escapeHTML(n.textContent):n.outerHTML).join("")}
     set innerHTML(v){this.replaceChildren(...parseFragment(String(v??"")))}
-    get outerHTML(){const attrs=Object.entries(this.attrs).map(([k,v])=>" "+k+"=\""+String(v).replaceAll("\"","&quot;")+"\"").join("");return "<"+this.localName+attrs+">"+this.innerHTML+"</"+this.localName+">"}
+    get outerHTML(){const attrs=Object.entries(this.attrs).map(([k,v])=>" "+k+"=\""+escapeHTML(String(v)).replaceAll("\"","&quot;")+"\"").join("");return "<"+this.localName+attrs+">"+(voidElements.has(this.localName)?"":this.innerHTML+"</"+this.localName+">")}
     getAttribute(k){return this.attrs[String(k).toLowerCase()]??null}
     hasAttribute(k){return this.getAttribute(k)!==null}
-    setAttribute(k,v){k=String(k).toLowerCase();const old=this.attrs[k]??null;const value=String(v);this.attrs[k]=value;if(old!==value)notifyMutation(this,"attributes",{attributeName:k,oldValue:old})}
+    setAttribute(k,v){k=String(k).toLowerCase();const old=this.attrs[k]??null;const value=String(v);this.attrs[k]=value;if(old!==value)notifyMutation(this,"attributes",{attributeName:k,oldValue:old});if(k==="src")scheduleInsertedScripts(this)}
     removeAttribute(k){k=String(k).toLowerCase();if(Object.prototype.hasOwnProperty.call(this.attrs,k)){const old=this.attrs[k];delete this.attrs[k];notifyMutation(this,"attributes",{attributeName:k,oldValue:old})}}
     toggleAttribute(k,force){const has=this.hasAttribute(k),next=force===undefined?!has:!!force;if(next)this.setAttribute(k,"");else this.removeAttribute(k);return next}
     appendChild(node){
-      if(!(node instanceof Element || node instanceof Text))throw TypeError("Expected a node");
+      if(node instanceof DocumentFragment){for(const child of [...node.childNodes])this.appendChild(child);return node}
+      if(!(node instanceof Node)||node.nodeType===9)throw TypeError("Expected a node");
       for(let p=this;p;p=p.parentNode)if(p===node)throw Error("Cyclic tree");
       const previous=this.lastChild;node.remove();node.parentNode=this;this.childNodes.push(node);
-      notifyMutation(this,"childList",{addedNodes:[node],previousSibling:previous,nextSibling:null});return node;
+      notifyMutation(this,"childList",{addedNodes:[node],previousSibling:previous,nextSibling:null});scheduleInsertedScripts(node);return node;
     }
     append(...nodes){for(const n of nodes)this.appendChild(typeof n==="string"?new Text(n):n)}
     prepend(...nodes){for(const n of [...nodes].reverse())this.insertBefore(typeof n==="string"?new Text(n):n,this.firstChild)}
     before(...nodes){if(this.parentNode)for(const n of nodes)this.parentNode.insertBefore(typeof n==="string"?new Text(n):n,this)}
     after(...nodes){if(this.parentNode){let ref=this.nextSibling;for(const n of nodes)this.parentNode.insertBefore(typeof n==="string"?new Text(n):n,ref)}}
-    replaceChildren(...nodes){const removed=this.childNodes.slice();for(const n of removed)n.parentNode=null;this.childNodes=[];if(removed.length)notifyMutation(this,"childList",{removedNodes:removed,previousSibling:null,nextSibling:null});this.append(...nodes)}
+    replaceChildren(...nodes){const removed=this.childNodes.slice();for(const n of removed)n.parentNode=null;this.childNodes=new NodeList();if(removed.length)notifyMutation(this,"childList",{removedNodes:removed,previousSibling:null,nextSibling:null});this.append(...nodes)}
     insertBefore(node,reference){
       if(reference===null||reference===undefined)return this.appendChild(node);
-      if(!(node instanceof Element||node instanceof Text))throw TypeError("Expected a node");
+      if(node instanceof DocumentFragment){for(const child of [...node.childNodes])this.insertBefore(child,reference);return node}
+      if(!(node instanceof Node)||node.nodeType===9)throw TypeError("Expected a node");
+      for(let p=this;p;p=p.parentNode)if(p===node)throw Error("Cyclic tree");
       if(!this.childNodes.includes(reference))throw Error("Reference is not a child");
       if(node===reference)return node;
       node.remove();const i=this.childNodes.indexOf(reference),previous=this.childNodes[i-1]||null;
       node.parentNode=this;this.childNodes.splice(i,0,node);
-      notifyMutation(this,"childList",{addedNodes:[node],previousSibling:previous,nextSibling:reference});return node;
+      notifyMutation(this,"childList",{addedNodes:[node],previousSibling:previous,nextSibling:reference});scheduleInsertedScripts(node);return node;
     }
     replaceChild(node,old){
       if(node===old)return old;if(!this.childNodes.includes(old))throw Error("Not a child");
-      if(!(node instanceof Element||node instanceof Text))throw TypeError("Expected a node");
+      if(node instanceof DocumentFragment){this.insertBefore(node,old);this.removeChild(old);return old}
+      if(!(node instanceof Node)||node.nodeType===9)throw TypeError("Expected a node");
+      for(let p=this;p;p=p.parentNode)if(p===node)throw Error("Cyclic tree");
       node.remove();const i=this.childNodes.indexOf(old),previous=this.childNodes[i-1]||null,next=this.childNodes[i+1]||null;
       this.childNodes[i]=node;node.parentNode=this;old.parentNode=null;
-      notifyMutation(this,"childList",{addedNodes:[node],removedNodes:[old],previousSibling:previous,nextSibling:next});return old;
+      notifyMutation(this,"childList",{addedNodes:[node],removedNodes:[old],previousSibling:previous,nextSibling:next});scheduleInsertedScripts(node);return old;
     }
     removeChild(n){const i=this.childNodes.indexOf(n);if(i<0)throw Error("Not a child");const previous=this.childNodes[i-1]||null,next=this.childNodes[i+1]||null;this.childNodes.splice(i,1);n.parentNode=null;
       notifyMutation(this,"childList",{removedNodes:[n],previousSibling:previous,nextSibling:next});return n}
     remove(){this.parentNode?.removeChild(this)}
-    *descendants(){for(const c of this.children){yield c;yield* c.descendants()}}
+    replaceWith(...nodes){if(this.parentNode){this.before(...nodes);this.remove()}}
+    *descendants(){
+      const pending=[...this.children].reverse();
+      while(pending.length){const child=pending.pop();yield child;for(let i=child.childNodes.length-1;i>=0;i--){const nested=child.childNodes[i];if(nested instanceof Element)pending.push(nested)}}
+    }
     matches(s){return matches(this,s)}
     closest(s){for(let p=this;p instanceof Element;p=p.parentNode)if(p.matches(s))return p;return null}
     contains(node){for(let p=node;p;p=p.parentNode)if(p===this)return true;return false}
-    getElementsByTagName(tag){tag=String(tag).toLowerCase();return [...this.descendants()].filter(n=>tag==="*"||n.localName===tag)}
-    getElementsByClassName(names){const wanted=String(names).trim().split(/\s+/).filter(Boolean);return [...this.descendants()].filter(n=>wanted.every(c=>n.classList.contains(c)))}
-    querySelectorAll(s){return [...this.descendants()].filter(n=>matches(n,s))}
+    getElementsByTagName(tag){tag=String(tag).toLowerCase();return HTMLCollection.from([...this.descendants()].filter(n=>tag==="*"||n.localName===tag))}
+    getElementsByClassName(names){const wanted=String(names).trim().split(/\s+/).filter(Boolean);return HTMLCollection.from([...this.descendants()].filter(n=>wanted.every(c=>n.classList.contains(c))))}
+    querySelectorAll(s){return NodeList.from([...this.descendants()].filter(n=>matches(n,s)))}
     querySelector(s){return this.querySelectorAll(s)[0]||null}
     insertAdjacentHTML(position,html){const nodes=parseFragment(String(html));if(position==="beforeend")this.append(...nodes);else if(position==="afterbegin")this.prepend(...nodes);else if(position==="beforebegin")this.before(...nodes);else if(position==="afterend")this.after(...nodes);else throw TypeError("Invalid position")}
     focus(){doc.activeElement=this;this.dispatchEvent(new Event("focus"))}
     blur(){if(doc.activeElement===this)doc.activeElement=doc.body;this.dispatchEvent(new Event("blur"))}
-    click(){if(!this.disabled)this.dispatchEvent(new Event("click",{bubbles:true}))}
+    click(){if(!this.disabled)this.dispatchEvent(new MouseEvent("click",{bubbles:true,cancelable:true}))}
+  }
+  class Element extends ParentNode {
+    get attributes(){return Object.entries(this.attrs).map(([name,value])=>({name,value,nodeName:name,nodeValue:value,ownerElement:this}))}
+    getAttributeNames(){return Object.keys(this.attrs)}
+    hasAttributes(){return Object.keys(this.attrs).length>0}
+    getAttributeNS(_namespace,name){return this.getAttribute(name)}
+    setAttributeNS(_namespace,name,value){this.setAttribute(name,value)}
+    removeAttributeNS(_namespace,name){this.removeAttribute(name)}
+    hasAttributeNS(_namespace,name){return this.hasAttribute(name)}
+    get baseURI(){return doc.baseURI}
+    get clientWidth(){return elementSize(this,"width")}
+    get clientHeight(){return elementSize(this,"height")}
+    get offsetWidth(){return this.clientWidth} get offsetHeight(){return this.clientHeight}
+    get scrollWidth(){return this.clientWidth} get scrollHeight(){return this.clientHeight}
+    get offsetTop(){return 0} get offsetLeft(){return 0}
+    getBoundingClientRect(){return new DOMRect(0,0,this.clientWidth,this.clientHeight)}
+    getClientRects(){return this.clientWidth&&this.clientHeight?[this.getBoundingClientRect()]:[]}
+    scrollIntoView(){}
+    get tabIndex(){return Number(this.getAttribute("tabindex")??-1)}
+    set tabIndex(value){this.setAttribute("tabindex",value)}
+    get scrollTop(){return this._scrollTop||0} set scrollTop(value){this._scrollTop=Number(value)||0}
+    get scrollLeft(){return this._scrollLeft||0} set scrollLeft(value){this._scrollLeft=Number(value)||0}
+  }
+  class HTMLElement extends Element {}
+  class SVGElement extends Element {}
+  class DocumentFragment extends ParentNode {
+    constructor(){super("#fragment")}
+    get nodeType(){return 11} get nodeName(){return "#document-fragment"}
+  }
+  class Document extends ParentNode {
+    constructor(){super("#document")}
+    get nodeType(){return 9} get nodeName(){return "#document"}
+    get ownerDocument(){return null}
+  }
+  class HTMLDocument extends Document {}
+  class Comment extends Node {
+    constructor(value){super();this.data=String(value);this.parentNode=null}
+    get nodeType(){return 8} get nodeName(){return "#comment"}
+    get nodeValue(){return this.data} set nodeValue(v){this.data=String(v)}
+    get textContent(){return this.data} set textContent(v){this.data=String(v)}
+    get outerHTML(){return "<!--"+this.data+"-->"}
+    remove(){this.parentNode?.removeChild(this)}
+  }
+  const htmlNamespace="http://www.w3.org/1999/xhtml",svgNamespace="http://www.w3.org/2000/svg";
+  const constructors=new Map();
+  for(const [tag,name] of Object.entries({html:"HTMLHtmlElement",head:"HTMLHeadElement",body:"HTMLBodyElement",div:"HTMLDivElement",span:"HTMLSpanElement",p:"HTMLParagraphElement",a:"HTMLAnchorElement",area:"HTMLAreaElement",img:"HTMLImageElement",input:"HTMLInputElement",textarea:"HTMLTextAreaElement",button:"HTMLButtonElement",form:"HTMLFormElement",select:"HTMLSelectElement",option:"HTMLOptionElement",script:"HTMLScriptElement",style:"HTMLStyleElement",link:"HTMLLinkElement",meta:"HTMLMetaElement",iframe:"HTMLIFrameElement",canvas:"HTMLCanvasElement",table:"HTMLTableElement",ul:"HTMLUListElement",ol:"HTMLOListElement",li:"HTMLLIElement"})){
+    const Constructor=class extends HTMLElement {constructor(attrs={}){super(tag,attrs)}};
+    Object.defineProperty(Constructor,"name",{value:name});
+    constructors.set(tag,Constructor);globalThis[name]=Constructor;
+  }
+  function createElement(tag,attrs={},namespace=htmlNamespace){
+    tag=String(tag).toLowerCase();
+    const Constructor=constructors.get(tag);
+    const element=namespace===svgNamespace?new SVGElement(tag,attrs):Constructor?new Constructor(attrs):new HTMLElement(tag,attrs);
+    element.namespaceURI=namespace;return element;
+  }
+  Object.assign(globalThis,{Element,HTMLElement,SVGElement,Document,HTMLDocument,DocumentFragment,Text,Comment});
+  globalThis.DOMRect=class DOMRect {
+    constructor(x=0,y=0,width=0,height=0){Object.assign(this,{x,y,width,height})}
+    get top(){return Math.min(this.y,this.y+this.height)}get left(){return Math.min(this.x,this.x+this.width)}
+    get right(){return Math.max(this.x,this.x+this.width)}get bottom(){return Math.max(this.y,this.y+this.height)}
+    toJSON(){return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,left:this.left,right:this.right,bottom:this.bottom}}
+  };
+  function elementSize(el,axis){
+    if(el===doc.body||el===doc.documentElement)return axis==="width"?innerWidth:innerHeight;
+    const style=computedStyle(el);if(style.display==="none")return 0;
+    const value=style.getPropertyValue(axis)||el.getAttribute(axis)||"";
+    if(/^\d+(?:\.\d+)?(px)?$/.test(value))return Number.parseFloat(value);
+    if(value.endsWith("%"))return (axis==="width"?innerWidth:innerHeight)*Number.parseFloat(value)/100;
+    return axis==="width"?(style.display==="block"?innerWidth:Math.min(innerWidth,el.textContent.length*8)):el.textContent?20:0;
+  }
+  const voidElements=new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+  function escapeHTML(text){return String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;")}
+  function decodeHTML(text){
+    const names={amp:"&",lt:"<",gt:">",quot:'"',apos:"'",nbsp:"\u00a0",copy:"©",reg:"®",hellip:"…",mdash:"—",ndash:"–"};
+    return String(text).replace(/&(#(?:x[\da-f]+|\d+)|[a-z][a-z0-9]*);/gi,(match,name)=>{
+      if(name[0]==="#"){const n=name[1].toLowerCase()==="x"?parseInt(name.slice(2),16):Number(name.slice(1));return n>0&&n<=0x10ffff&&!(n>=0xd800&&n<=0xdfff)?String.fromCodePoint(n):"\ufffd"}return names[name]??match;
+    });
   }
   function parseFragment(html){
-    const root=new Element("#fragment"),stack=[root];
-    const voids=new Set(["area","base","br","col","embed","hr","img","input","link","meta","source","track","wbr"]);
-    const tokens=String(html).match(/<!--[\s\S]*?-->|<\/?[A-Za-z][^>]*>|[^<]+|</g)||[];
-    for(const token of tokens){
-      if(token.startsWith("<!--"))continue;
+    const root=new DocumentFragment(),stack=[root];
+    const source=String(html),tokens=/<(?:!--[\s\S]*?--|\/?[A-Za-z](?:[^"'<>]|"[^"]*"|'[^']*')*)>|[^<]+|</g;
+    for(let match;(match=tokens.exec(source));){
+      const token=match[0];
+      if(token.startsWith("<!--")){stack.at(-1).appendChild(new Comment(token.slice(4,-3)));continue}
       if(token.startsWith("</")){
         const name=(token.match(/^<\/\s*([\w-]+)/)||[])[1]?.toLowerCase();
         if(name){for(let i=stack.length-1;i>0;i--)if(stack[i].localName===name){stack.length=i;break}}
-      }else if(token[0]==="<"&&/^<[A-Za-z]/.test(token)){
+      }else if(/^<[A-Za-z]/.test(token)){
         const tag=(token.match(/^<([\w-]+)/)||[])[1];if(!tag)continue;
-        const el=new Element(tag);
-        const tail=token.slice(tag.length+1).replace(/\/?\s*>$/," ");
+        const lower=tag.toLowerCase();
+        if(stack.at(-1).localName===lower&&["p","li","option","dt","dd","td","th","tr"].includes(lower))stack.pop();
+        const namespace=lower==="svg"||stack.at(-1).namespaceURI===svgNamespace?svgNamespace:htmlNamespace;
+        const el=createElement(tag,{},namespace);
+        const tail=token.slice(tag.length+1,-1);
         for(const attr of tail.matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)){
-          const key=attr[1].toLowerCase();if(key!==tag.toLowerCase())el.setAttribute(key,attr[2]??attr[3]??attr[4]??"");
+          const key=attr[1].toLowerCase();el.setAttribute(key,decodeHTML(attr[2]??attr[3]??attr[4]??""));
         }
         stack.at(-1).appendChild(el);
-        if(!voids.has(el.localName)&&!token.endsWith("/>"))stack.push(el);
-      }else if(token==="<")stack.at(-1).appendChild(new Text("<"));
-      else stack.at(-1).appendChild(new Text(token.replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;/g,"'")));
+        if(["script","style","textarea","title"].includes(lower)){
+          const close=new RegExp("</"+lower+"\\s*>","ig");close.lastIndex=tokens.lastIndex;const end=close.exec(source);
+          const data=source.slice(tokens.lastIndex,end?.index??source.length);el.appendChild(new Text(lower==="script"||lower==="style"?data:decodeHTML(data)));
+          tokens.lastIndex=end?close.lastIndex:source.length;
+        }else if(!voidElements.has(lower)&&!(namespace===svgNamespace&&token.endsWith("/>")))stack.push(el);
+      }else stack.at(-1).appendChild(new Text(decodeHTML(token)));
     }
-    return root.childNodes;
+    return [...root.childNodes];
   }
-  globalThis.Element=Element;globalThis.HTMLElement=Element;
-  function inflate(raw){
-    const el=new Element(raw.tag,raw.attrs);
-    for(const c of raw.children)el.appendChild(c.Element?inflate(c.Element):new Text(c.Text));
-    return el
+  function inflate(raw,namespace=htmlNamespace){
+    const root=new HTMLDocument(),pending=[[raw,root,namespace]];
+    while(pending.length){
+      const [input,parent,inherited]=pending.pop();
+      for(const child of input.children){
+        if(child.Element){
+          const entry=child.Element,ns=entry.tag==="svg"?svgNamespace:inherited;
+          const node=createElement(entry.tag,entry.attrs,ns);
+          node.parentNode=parent;parent.childNodes.push(node);pending.push([entry,node,ns]);
+        }else{const node=new Text(child.Text);node.parentNode=parent;parent.childNodes.push(node)}
+      }
+    }
+    return root;
   }
   const doc=globalThis.document=inflate(JSON.parse(input));
-  doc.createElement=tag=>new Element(tag);
-  doc.createElementNS=(namespace,tag)=>{const el=new Element(tag);el.namespaceURI=String(namespace||"");return el};
+  doc.createElement=tag=>createElement(tag);
+  doc.createElementNS=(namespace,tag)=>createElement(tag,{},String(namespace||""));
+  doc.createDocumentFragment=()=>new DocumentFragment();
   doc.createTextNode=s=>new Text(s);
+  doc.createComment=s=>new Comment(s);
+  doc.importNode=(node,deep=false)=>node.cloneNode(deep);
+  doc.adoptNode=node=>{node.remove();return node};
   doc.getElementById=id=>[...doc.descendants()].find(x=>x.id===String(id))||null;
-  doc.getElementsByTagName=Element.prototype.getElementsByTagName.bind(doc);
-  doc.getElementsByClassName=Element.prototype.getElementsByClassName.bind(doc);
-  doc.forms=doc.getElementsByTagName("form");doc.images=doc.getElementsByTagName("img");
-  doc.links=[...doc.getElementsByTagName("a"),...doc.getElementsByTagName("area")].filter(x=>x.href);
-  doc.scripts=doc.getElementsByTagName("script");doc.activeElement=null;
+  doc.getElementsByName=name=>NodeList.from([...doc.descendants()].filter(x=>x.name===String(name)));
+  doc.createEvent=type=>type==="MouseEvent"?new MouseEvent(""):new Event("");
+  Event.prototype.initEvent=function(type,bubbles=false,cancelable=false){this.type=String(type);this.bubbles=!!bubbles;this.cancelable=!!cancelable};
+  doc.activeElement=null;
   doc.visibilityState="visible";doc.hidden=false;doc.compatMode="CSS1Compat";doc.referrer="";doc.characterSet="UTF-8";doc.defaultView=globalThis;
-  doc.readyState="loading";
+  doc.readyState="loading";doc.currentScript=null;
   Object.defineProperties(doc,{
     body:{get:()=>doc.querySelector("body")||doc},
     head:{get:()=>doc.querySelector("head")},
     documentElement:{get:()=>doc.querySelector("html")||doc},
+    forms:{get:()=>doc.getElementsByTagName("form")},
+    images:{get:()=>doc.getElementsByTagName("img")},
+    links:{get:()=>HTMLCollection.from([...doc.getElementsByTagName("a"),...doc.getElementsByTagName("area")].filter(x=>x.hasAttribute("href")))},
+    scripts:{get:()=>doc.getElementsByTagName("script")},
+    baseURI:{get:()=>{const base=doc.querySelector("base[href]")?.getAttribute("href");return base?new URL(base,location.href).href:location.href}},
     title:{get:()=>doc.querySelector("title")?.textContent||"",set:v=>{
-      let el=doc.querySelector("title");if(!el){el=new Element("title");(doc.head||doc).append(el)}el.textContent=v;
+      let el=doc.querySelector("title");if(!el){el=createElement("title");(doc.head||doc).append(el)}el.textContent=v;
     }}
   });
+  const parserScripts=[...doc.scripts];
+  globalThis.Image=function(width,height){const image=createElement("img");if(width!==undefined)image.setAttribute("width",width);if(height!==undefined)image.setAttribute("height",height);return image};
+  Image.prototype=globalThis.HTMLImageElement.prototype;
   const makeStorage=()=>{
     const values=new Map();return {get length(){return values.size},key:i=>[...values.keys()][Number(i)]??null,
       getItem:k=>values.has(String(k))?values.get(String(k)):null,
@@ -596,14 +770,50 @@
   globalThis.CSS={supports:(property,value)=>cssSupports(`(${String(property).trim()}:${String(value).trim()})`),escape:value=>String(value).replace(/[^a-zA-Z0-9_-]/g,c=>`\\${c.codePointAt(0).toString(16)} `)};
   globalThis.requestIdleCallback=fn=>addTimer(()=>fn({didTimeout:false,timeRemaining:()=>8}),1,false,[]);
   globalThis.cancelIdleCallback=clearTimer;
-  globalThis.history={length:1,state:null,pushState(state,_title,url){this.state=state;if(url)globalThis.location.href=String(url)},replaceState(state,_title,url){this.state=state;if(url)globalThis.location.href=String(url)},back(){},forward(){},go(){}};
-  globalThis.location={href:"",protocol:"",host:"",hostname:"",port:"",pathname:"/",search:"",hash:"",origin:"",assign(url){this.href=String(url)},replace(url){this.href=String(url)},reload(){}};
-  function updateLocation(address){
-    const value=String(address||"");globalThis.location.href=value;
-    const m=value.match(/^([a-z][\w+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
-    if(m){location.protocol=m[1];location.host=m[2];location.hostname=m[2].split(":")[0].replace(/^.*@/,"");location.port=m[2].includes(":")?m[2].split(":").at(-1):"";location.pathname=m[3]||"/";location.search=m[4]||"";location.hash=m[5]||"";location.origin=m[1]+"//"+m[2]}
+  const locationParts={href:"",protocol:"",host:"",hostname:"",port:"",pathname:"/",search:"",hash:"",origin:""};
+  globalThis.location={};
+  for(const key of ["href","protocol","host","hostname","port","pathname","search","hash","origin"])
+    Object.defineProperty(location,key,{enumerable:true,get:()=>locationParts[key],set:key==="href"?value=>requestNavigation(value,"visit"):undefined});
+  location.assign=url=>requestNavigation(url,"visit");
+  location.replace=url=>requestNavigation(url,"replace");
+  location.reload=()=>requestNavigation("","reload");
+  function requestNavigation(url,kind){
+    if(kind==="reload"){pendingNavigation={kind,url:locationParts.href};return}
+    if(pendingNavigation)return;
+    try{pendingNavigation={kind,url:new URL(String(url),locationParts.href).href}}
+    catch(error){log("Navigation:",error?.message||error)}
   }
+  function updateLocation(address){
+    const value=String(address||"");locationParts.href=value;
+    const m=value.match(/^([a-z][\w+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+    if(m){locationParts.protocol=m[1];locationParts.host=m[2];locationParts.hostname=m[2].split(":")[0].replace(/^.*@/,"");locationParts.port=m[2].includes(":")?m[2].split(":").at(-1):"";locationParts.pathname=m[3]||"/";locationParts.search=m[4]||"";locationParts.hash=m[5]||"";locationParts.origin=m[1]+"//"+m[2]}
+  }
+  function updateHistoryUrl(url,kind){
+    const target=new URL(String(url),locationParts.href).href;
+    const current=new URL(locationParts.href);
+    const next=new URL(target);
+    if(current.origin!==next.origin)throw new DOMException("History URL must have the same origin","SecurityError");
+    updateLocation(target);doc.URL=target;doc.documentURI=target;
+    requestNavigation(target,kind);
+  }
+  globalThis.history={length:1,state:null,
+    pushState(state,_title,url){this.state=state;if(url!==undefined&&url!==null)updateHistoryUrl(url,"push_state")},
+    replaceState(state,_title,url){this.state=state;if(url!==undefined&&url!==null)updateHistoryUrl(url,"replace_state")},
+    back(){},forward(){},go(){}};
   updateLocation(address);doc.URL=location.href;doc.documentURI=location.href;doc.location=location;
+  const cookieValues=new Map(String(initialCookies).split(/;\s*/).filter(Boolean).map(pair=>{const i=pair.indexOf("=");return i<1?["", ""]:[pair.slice(0,i),pair.slice(i+1)]}).filter(pair=>pair[0]));
+  const blockedCookieNames=new Set(Array.isArray(httpOnlyCookies)?httpOnlyCookies.map(String):[]);
+  Object.defineProperty(doc,"cookie",{configurable:true,enumerable:true,
+    get(){return [...cookieValues].map(([name,value])=>name+"="+value).join("; ")},
+    set(value){
+      const raw=String(value).slice(0,4096),pair=raw.split(";",1)[0].trim(),i=pair.indexOf("=");
+      if(i<1||cookieWrites.length>=32)return;
+      const name=pair.slice(0,i).trim(),cookieValue=pair.slice(i+1).trim();
+      if(blockedCookieNames.has(name)||!name||/[;\s,=\\"]/.test(name)||/[\x00-\x08\x0a-\x1f\x7f;]/.test(cookieValue))return;
+      cookieWrites.push(raw);
+      cookieValues.set(name,cookieValue);
+    }
+  });
   const decodePart=value=>{try{return decodeURIComponent(String(value).replace(/\+/g," "))}catch{return String(value)}};
   const encodePart=value=>encodeURIComponent(String(value)).replace(/%20/g,"+");
   if(typeof globalThis.URLSearchParams==="undefined"){
@@ -668,14 +878,33 @@
     [Symbol.iterator](){return this.entries()}
   }
   globalThis.Headers=Headers;
-  function enqueueNetwork(url,method,resolve,reject){
+  function enqueueNetwork(url,method,resolve,reject,purpose="fetch"){
     if(networkTotal>=16||networkPending.size>=8){reject(new TypeError("CatEngine network request limit exceeded"));return 0}
     let target;
-    try{target=new URL(String(url),location.href).href}catch(error){reject(new TypeError("Invalid request URL"));return 0}
+    try{target=new URL(String(url),doc.baseURI).href}catch(error){reject(new TypeError("Invalid request URL"));return 0}
     if(target.length>8192){reject(new TypeError("Request URL is too long"));return 0}
     const id=++networkSerial;networkTotal++;
-    networkPending.set(id,{resolve,reject});networkQueue.push({id,url:target,method:String(method||"GET").toUpperCase()});
+    networkPending.set(id,{resolve,reject});networkQueue.push({id,url:target,method:String(method||"GET").toUpperCase(),purpose});
     return id;
+  }
+  function scheduleInsertedScripts(node){
+    if(!documentReady||!(node instanceof ParentNode)||!node.isConnected)return;
+    const scripts=node.localName==="script"?[node]:node.getElementsByTagName("script");
+    for(const script of scripts){
+      const source=script.getAttribute("src");
+      if(!source||insertedScripts.has(script))continue;
+      if(!["","text/javascript","application/javascript","text/ecmascript","application/ecmascript"].includes((script.getAttribute("type")||"").trim().toLowerCase()))continue;
+      insertedScripts.add(script);
+      const failed=()=>script.dispatchEvent(new Event("error"));
+      if(script.hasAttribute("integrity")){queueMicrotask(failed);continue}
+      enqueueNetwork(source,"GET",reply=>{
+        if(!reply.ok){failed();return}
+        const previous=doc.currentScript;doc.currentScript=script;
+        try{(0,eval)(reply.body);script.dispatchEvent(new Event("load"))}
+        catch(error){reportError(error);failed()}
+        finally{doc.currentScript=previous}
+      },failed,"script");
+    }
   }
   class PageResponse {
     constructor(reply){this.ok=!!reply.ok;this.status=Number(reply.status)||0;this.statusText=this.status===200?"OK":this.status===204?"No Content":this.status?"HTTP Error":"";this.url=reply.url||"";this.type="basic";this.redirected=false;this.bodyUsed=false;this.headers=new Headers({"content-type":reply.content_type||""});this._body=String(reply.body||"")}
@@ -688,7 +917,7 @@
   globalThis.Request=class Request {
     constructor(input,init={}){
       const source=input instanceof Request?input:null;
-      this.url=new URL(source?source.url:String(input),location.href).href;
+      this.url=new URL(source?source.url:String(input),doc.baseURI).href;
       this.method=String(init.method||source?.method||"GET").toUpperCase();
       this.headers=new Headers(init.headers||source?.headers||{});
       this.credentials=init.credentials||source?.credentials||"same-origin";
@@ -706,7 +935,7 @@
   });
   globalThis.XMLHttpRequest=class XMLHttpRequest extends Events {
     constructor(){super();this.readyState=0;this.status=0;this.statusText="";this.responseText="";this.response=null;this.responseType="";this.timeout=0;this.withCredentials=false;this._method="GET";this._url="";this._headers=new Headers();this._responseHeaders=new Headers();this._requestId=0;this._sent=false}
-    open(method,url,async=true){if(async===false)throw new TypeError("Synchronous XHR is disabled in CatEngine");this._method=String(method||"GET").toUpperCase();if(this._method!=="GET")throw new TypeError("CatEngine currently supports GET requests only");this._url=new URL(String(url),location.href).href;this._sent=false;this.readyState=1;this.dispatchEvent(new Event("readystatechange"))}
+    open(method,url,async=true){if(async===false)throw new TypeError("Synchronous XHR is disabled in CatEngine");this._method=String(method||"GET").toUpperCase();if(this._method!=="GET")throw new TypeError("CatEngine currently supports GET requests only");this._url=new URL(String(url),doc.baseURI).href;this._sent=false;this.readyState=1;this.dispatchEvent(new Event("readystatechange"))}
     setRequestHeader(name,value){if(this.readyState!==1||this._sent)throw new Error("InvalidStateError");this._headers.append(name,value)}
     getResponseHeader(name){return this.readyState<2?null:this._responseHeaders.get(name)}
     getAllResponseHeaders(){let out="";this._responseHeaders.forEach((v,k)=>{out+=k+": "+v+"\r\n"});return out}
@@ -757,22 +986,54 @@
     disconnect(){this.targets.clear();this.records.length=0;observers.delete(this)}
     takeRecords(){return this.records.splice(0,256)}
   };
-  globalThis.AbortController=class {constructor(){this.signal={aborted:false,reason:undefined,addEventListener(){},removeEventListener(){}}}abort(reason){this.signal.aborted=true;this.signal.reason=reason}};
-  function pack(el,depth=0){
-    if(depth>32)throw Error("DOM depth exceeded");
-    const attrs={...el.attrs};delete attrs["data-meow-event"];
-    if(el.localName==="button"){const id=ids.get(el);activeButtons.set(id,el);attrs["data-meow-event"]=String(id)}
-    return {tag:el.localName,attrs,children:el.childNodes.map(c=>c instanceof Text?{Text:String(c.textContent)}:{Element:pack(c,depth+1)})}
+  globalThis.AbortSignal=class AbortSignal extends Events {
+    constructor(){super();this.aborted=false;this.reason=undefined;this.onabort=null}
+    throwIfAborted(){if(this.aborted)throw this.reason}
+    static abort(reason){const controller=new AbortController();controller.abort(reason);return controller.signal}
+  };
+  globalThis.AbortController=class {constructor(){this.signal=new AbortSignal()}abort(reason){if(this.signal.aborted)return;this.signal.aborted=true;this.signal.reason=reason??new Error("AbortError");this.signal.dispatchEvent(new Event("abort"))}};
+  globalThis.DOMException=class DOMException extends Error {constructor(message="",name="Error"){super(message);this.name=name}};
+  globalThis.screen={width:innerWidth,height:innerHeight,availWidth:innerWidth,availHeight:innerHeight,colorDepth:24,pixelDepth:24};
+  globalThis.getSelection=()=>({toString:()=>"",rangeCount:0,isCollapsed:true});
+  globalThis.isSecureContext=location.protocol==="https:";
+  function pack(root){
+    const result={tag:root.localName,attrs:Object.assign(Object.create(null),root.attrs),children:[]};
+    const pending=[[root,result,0]];let count=0;
+    while(pending.length){
+      const [el,snapshot,depth]=pending.pop();
+      if(depth>32||++count>5000)throw Error("DOM snapshot limit exceeded");
+      delete snapshot.attrs["data-meow-event"];
+      if(el.localName==="button"){const id=ids.get(el);activeButtons.set(id,el);snapshot.attrs["data-meow-event"]=String(id)}
+      // Script text is never consumed by the native layout tree. Keeping it in
+      // worker memory only avoids copying large bundles on every frame.
+      if(el.localName==="script")continue;
+      for(const child of el.childNodes){
+        if(child instanceof Comment)continue;
+        if(child instanceof Text){snapshot.children.push({Text:child.data});continue}
+        const next={tag:child.localName,attrs:Object.assign(Object.create(null),child.attrs),children:[]};
+        snapshot.children.push({Element:next});pending.push([child,next,depth+1]);
+      }
+    }
+    return result;
   }
+  documentReady=true;
   return (action,elapsed=now,networkPayload="")=>{
     now=elapsed;
     if(action===0){
-      doc.readyState="interactive";doc.dispatchEvent(new Event("DOMContentLoaded"));
-      doc.readyState="complete";win.dispatchEvent(new Event("load"));globalThis.onload?.();
+      doc.currentScript=null;doc.readyState="interactive";doc.dispatchEvent(new Event("readystatechange"));doc.dispatchEvent(new Event("DOMContentLoaded",{bubbles:true}));
+      doc.readyState="complete";doc.dispatchEvent(new Event("readystatechange"));win.dispatchEvent(new Event("load"));
     }else if(action>0){activeButtons.get(action)?.click()}
-    else if(action===-3){fireTimer()}
+    else if(action===-3){safely(fireTimer)}
     else if(action===-4){completeNetwork(networkPayload)}
     else if(action===-2){return nextDelay()}
-    else {activeButtons=new Map();return JSON.stringify({root:pack(doc),logs,requests:networkQueue.splice(0,4)})}
+    else if(action===-5){log("JavaScript:",networkPayload)}
+    else if(action===-6){doc.currentScript=parserScripts[Number(networkPayload)]||null}
+    else if(action===-7){doc.currentScript=null;doc.readyState="interactive"}
+    else {
+      activeButtons=new Map();
+      const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),cookie_writes:cookieWrites.splice(0,32),document_url:locationParts.href};
+      if(pendingNavigation){snapshot.navigation=pendingNavigation;pendingNavigation=null}
+      return stringify(snapshot);
+    }
   };
 })

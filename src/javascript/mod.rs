@@ -40,6 +40,10 @@ struct WorkerSource {
     #[serde(default)]
     styles: Vec<(String, String)>,
     csp: Vec<String>,
+    #[serde(default)]
+    cookies: String,
+    #[serde(default)]
+    http_only_cookies: Vec<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Trust {
@@ -281,7 +285,8 @@ fn fetch_requests(
             id: request.id, ok: false, status: 0, url: String::new(),
             content_type: String::new(), body: String::new(), error: String::new(),
         };
-        if request.id == 0 || request.url.len() > 8192 || !request.method.eq_ignore_ascii_case("GET") {
+        if request.id == 0 || request.url.len() > 8192 || !request.method.eq_ignore_ascii_case("GET")
+            || !matches!(request.purpose.as_str(), "" | "fetch" | "script") {
             reply.error = "CatEngine supports bounded same-origin GET requests".into();
             replies.push(reply);
             continue;
@@ -306,7 +311,13 @@ fn fetch_requests(
             replies.push(reply);
             continue;
         }
-        if policies.iter().any(|policy| !csp_allows_connect(policy, &document, &resource)) {
+        let script = request.purpose == "script";
+        let element = Element { tag: "script".into(), attrs: Default::default(), children: Vec::new() };
+        let allowed = |resource: &url::Url| policies.iter().all(|policy| {
+            if script { csp_allows_external(policy, &element, &document, resource) }
+            else { csp_allows_connect(policy, &document, resource) }
+        });
+        if !allowed(&resource) {
             reply.error = "Blocked by Content Security Policy".into();
             replies.push(reply);
             continue;
@@ -321,9 +332,17 @@ fn fetch_requests(
         match crate::net::fetch(&target, Some(document_url), limit as u64, false) {
             Ok(response) => {
                 let size = response.bytes.len();
+                let final_allowed = url::Url::parse(&response.url).is_ok_and(|final_url| allowed(&final_url));
+                let mime = response.mime.split(';').next().unwrap_or("").trim();
+                let executable = matches!(mime, "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "text/x-javascript");
                 let body = response.text();
                 *total_bytes = (*total_bytes).saturating_add(size);
                 *total_requests += 1;
+                if !final_allowed || script && !executable {
+                    reply.error = if !final_allowed { "Blocked by Content Security Policy" } else { "Invalid script MIME type" }.into();
+                    replies.push(reply);
+                    continue;
+                }
                 reply.ok = (200..300).contains(&response.status);
                 reply.status = response.status;
                 reply.url = response.url;
@@ -364,13 +383,65 @@ struct Snapshot {
     root: Element,
     logs: Vec<String>,
     #[serde(default)]
+    document_url: String,
+    #[serde(default)]
     requests: Vec<NetworkRequest>,
+    #[serde(default)]
+    cookie_writes: Vec<String>,
+    #[serde(default)]
+    navigation: Option<RawNavigation>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct RawNavigation {
+    kind: String,
+    #[serde(default)]
+    url: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationKind {
+    Visit,
+    Replace,
+    Reload,
+    PushState,
+    ReplaceState,
+}
+#[derive(Clone, Debug)]
+pub struct NavigationCommand {
+    pub kind: NavigationKind,
+    pub url: String,
+}
+fn validate_js_navigation(raw: RawNavigation, document_url: &str) -> Result<NavigationCommand, String> {
+    let document = url::Url::parse(document_url).map_err(|_| "Некорректный URL документа")?;
+    let kind = match raw.kind.as_str() {
+        "visit" => NavigationKind::Visit,
+        "replace" => NavigationKind::Replace,
+        "reload" => NavigationKind::Reload,
+        "push_state" => NavigationKind::PushState,
+        "replace_state" => NavigationKind::ReplaceState,
+        _ => return Err("Неизвестная команда навигации".into()),
+    };
+    if raw.url.len() > 8192 {
+        return Err("URL навигации слишком длинный".into());
+    }
+    let target = document.join(&raw.url).map_err(|_| "Некорректный URL навигации")?;
+    let target = crate::net::allowed(target.as_str())?;
+    if kind == NavigationKind::Reload && !same_origin(&document, &target) {
+        return Err("Reload должен оставаться в исходном origin".into());
+    }
+    if matches!(kind, NavigationKind::PushState | NavigationKind::ReplaceState)
+        && !same_origin(&document, &target)
+    {
+        return Err("History API допускает только URL того же origin".into());
+    }
+    Ok(NavigationCommand { kind, url: target.into() })
 }
 #[derive(Debug, serde::Deserialize)]
 struct NetworkRequest {
     id: u32,
     url: String,
     method: String,
+    #[serde(default)]
+    purpose: String,
 }
 #[derive(serde::Serialize)]
 struct NetworkReply {
@@ -392,6 +463,7 @@ pub struct Frame {
     pub completes_action: bool,
     pub page: Page,
     pub logs: Vec<String>,
+    pub navigation: Option<NavigationCommand>,
 }
 pub struct Session {
     #[cfg(test)]
@@ -550,7 +622,15 @@ pub fn worker() -> Result<(), String> {
     })?;
     let mut previous = String::new();
     let mut tick = false;
-    let result = run(&source.html, &source.base_url, &source.csp, &source.scripts, &source.styles, |json, delay| {
+    let result = run_with_cookies(
+        &source.html,
+        &source.base_url,
+        &source.csp,
+        &source.scripts,
+        &source.styles,
+        &source.cookies,
+        &source.http_only_cookies,
+        |json, delay| {
         if tick && previous == json {
             send(&mut output, route, UNCHANGED, &delay.to_le_bytes()).map_err(|e| e.to_string())?;
         } else {
@@ -581,7 +661,8 @@ pub fn worker() -> Result<(), String> {
             ))),
             _ => Err("IPC".into()),
         }
-    });
+        },
+    );
     if let Err(e) = &result {
         let _ = send(&mut output, route, FAILURE, e.as_bytes());
     }
@@ -595,32 +676,61 @@ fn run(
     external_styles: &[(String, String)],
     mut exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
 ) -> Result<(), String> {
+    let cookies = crate::net::cookies::visible_for(base_url);
+    let http_only = crate::net::cookies::http_only_names_for(base_url);
+    run_with_cookies(
+        src,
+        base_url,
+        headers,
+        external_scripts,
+        external_styles,
+        &cookies,
+        &http_only,
+        exchange,
+    )
+}
+
+fn run_with_cookies(
+    src: &str,
+    base_url: &str,
+    headers: &[String],
+    external_scripts: &std::collections::HashMap<String, String>,
+    external_styles: &[(String, String)],
+    initial_cookies: &str,
+    http_only_cookies: &[String],
+    mut exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
+) -> Result<(), String> {
     let dom = crate::html::parse(src);
     let policies = policies_for(&dom, headers);
+    let resource_base=crate::html::document_base(&dom,base_url);
     let mut scripts = vec![];
     let mut count = 0;
+    let mut script_index = 0usize;
     dom.visit_active(&mut |e| {
         count += 1;
+        if e.tag != "script" { return; }
+        let index = script_index;
+        script_index += 1;
+        if scripts.len() >= 32 { return; }
         if classic_inline_script(e)
             && policies.iter().all(|policy| csp_allows_inline(policy, e))
         {
-            scripts.push(e.text());
+            scripts.push((index, false, e.text()));
         } else if e.tag == "script" {
             let kind = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
             if matches!(kind.as_str(), "" | "text/javascript" | "application/javascript")
                 && let Some(raw) = e.attr("src")
-                && let Some(target) = crate::net::resolve_resource(base_url, raw)
+                && let Some(target) = crate::net::resolve_resource(&resource_base, raw)
                 && let Some(code) = external_scripts.get(&target)
                 && let (Ok(document), Ok(resource)) = (url::Url::parse(base_url), url::Url::parse(&target))
                 && policies.iter().all(|policy| csp_allows_external(policy, e, &document, &resource))
             {
-                scripts.push(code.clone());
+                scripts.push((index, e.attr("defer").is_some() && e.attr("async").is_none(), code.clone()));
             }
         }
     });
-    if scripts.len() > 32 || count > 5000 {
-        return Err("Лимит 32 скрипта и 5000 элементов".into());
-    }
+    if count > 5000 { return Err("Лимит 5000 элементов".into()); }
+    scripts.sort_by_key(|(_, deferred, _)| *deferred);
     let json = serde_json::to_string(&dom).map_err(|e| e.to_string())?;
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(24 * 1024 * 1024);
@@ -638,6 +748,7 @@ fn run(
         )
     };
     reset();
+    if remote(base_url){deadline.store(clock.elapsed().as_millis() as usize+800,Ordering::Relaxed);}
     let js = Context::full(&rt).map_err(|e| e.to_string())?;
     js.with(|ctx| {
         let error = |e: rquickjs::Error| {
@@ -653,16 +764,37 @@ fn run(
         };
         let init: Function = ctx.eval(include_str!("dom.js")).map_err(&error)?;
         let style_json = serde_json::to_string(external_styles).map_err(|e| e.to_string())?;
-        let dispatch: Function = init.call((json, base_url, style_json)).map_err(&error)?;
-        for script in scripts {
-            ctx.eval::<(), _>(script).map_err(&error)?
+        let recover = remote(base_url);
+        let dispatch: Function = init
+            .call((json, base_url, style_json, recover, initial_cookies, http_only_cookies))
+            .map_err(|e| {
+                let msg = error(e);
+                if recover { format!("DOM initialization: {msg}") } else { msg }
+            })?;
+        let mut interactive = false;
+        for (index, deferred, script) in scripts {
+            if deferred && !interactive {
+                dispatch.call::<_, ()>((-7, clock.elapsed().as_secs_f64() * 1000., "")).map_err(&error)?;
+                interactive = true;
+            }
+            dispatch.call::<_, ()>((-6, clock.elapsed().as_secs_f64() * 1000., index.to_string())).map_err(&error)?;
+            if let Err(failure) = ctx.eval::<(), _>(script) {
+                let message = error(failure);
+                if !recover || clock.elapsed().as_millis() as usize >= deadline.load(Ordering::Relaxed)
+                    || message.to_ascii_lowercase().contains("out of memory") {
+                    return Err(message);
+                }
+                // A page's unsupported API or ordinary exception must not discard
+                // its DOM, stop later scripts, or prevent first paint.
+                dispatch.call::<_, ()>((-5, clock.elapsed().as_secs_f64() * 1000., message)).map_err(&error)?;
+            }
         }
         let mut action = 0i64;
         let mut network_response = String::new();
         loop {
             dispatch
                 .call::<_, ()>((action, clock.elapsed().as_secs_f64() * 1000., network_response.as_str()))
-                .map_err(&error)?;
+                .map_err(|e|{let msg=error(e);if recover{format!("DOM event: {msg}")}else{msg}})?;
             network_response.clear();
             for _ in 0..64 {
                 if !ctx.execute_pending_job() {
@@ -673,7 +805,7 @@ fn run(
                 return Err("Лимит очереди микрозадач".into());
             }
             let now = clock.elapsed().as_secs_f64() * 1000.;
-            let json: String = dispatch.call((-1, now, "")).map_err(&error)?;
+            let json: String = dispatch.call((-1, now, "")).map_err(|e|{let msg=error(e);if recover{format!("DOM snapshot: {msg}")}else{msg}})?;
             let delay: u32 = dispatch.call((-2, now, "")).map_err(&error)?;
             if json.len() > 1024 * 1024 {
                 return Err("DOM больше 1 МиБ".into());
@@ -813,6 +945,98 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
         let page = layout::from_dom("https://example.org/", &snapshot.root, |_| None);
         assert_eq!(page.title, "grid|#123456");
+    }
+
+    #[test]
+    fn document_cookie_hides_http_only_names_and_publishes_writes() {
+        let html = r#"<html><head><title>before</title></head><body><script>
+            document.title = document.cookie;
+            document.cookie = "session=script-value; Path=/";
+            document.cookie = "theme=dark; Path=/";
+            </script></body></html>"#;
+        let mut serialized = None;
+        run_with_cookies(
+            html,
+            "https://cookie-test.example/",
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            "theme=light",
+            &["session".into()],
+            |json, _| {
+                serialized = Some(json.to_owned());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        let snapshot: Snapshot =
+            serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
+        let page = layout::from_dom("https://cookie-test.example/", &snapshot.root, |_| None);
+        assert_eq!(page.title, "theme=light");
+        assert_eq!(snapshot.cookie_writes, ["theme=dark; Path=/"]);
+    }
+
+    #[test]
+    fn history_api_publishes_only_same_origin_navigation() {
+        let html = r#"<html><body><script>
+            history.pushState({page:2}, "", "/next");
+            document.title = location.pathname;
+            </script></body></html>"#;
+        let mut serialized = None;
+        run(
+            html,
+            "https://history-test.example/start",
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            |json, _| {
+                serialized = Some(json.to_owned());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        let snapshot: Snapshot =
+            serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
+        let navigation = validate_js_navigation(
+            snapshot.navigation.expect("history command"),
+            "https://history-test.example/start",
+        )
+        .unwrap();
+        assert_eq!(navigation.kind, NavigationKind::PushState);
+        assert_eq!(navigation.url, "https://history-test.example/next");
+        assert_eq!(snapshot.document_url, "https://history-test.example/next");
+
+        assert!(validate_js_navigation(
+            RawNavigation {
+                kind: "push_state".into(),
+                url: "https://elsewhere.example/".into(),
+            },
+            "https://history-test.example/start",
+        )
+        .is_err());
+
+        let mut serialized = None;
+        run(
+            r#"<script>history.pushState({}, "", "/next"); location.reload()</script>"#,
+            "https://history-test.example/start",
+            &[],
+            &std::collections::HashMap::new(),
+            &[],
+            |json, _| {
+                serialized = Some(json.to_owned());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        let snapshot: Snapshot =
+            serde_json::from_str(&serialized.expect("reload snapshot")).unwrap();
+        let reload = validate_js_navigation(
+            snapshot.navigation.expect("reload command"),
+            "https://history-test.example/start",
+        )
+        .unwrap();
+        assert_eq!(reload.kind, NavigationKind::Reload);
+        assert_eq!(reload.url, "https://history-test.example/next");
     }
 
     #[test]
@@ -1006,7 +1230,7 @@ mod tests {
         let f = frame(&mut s).unwrap();
         assert_eq!(f.page.title, "1");
         assert_eq!(f.page.text.trim(), "ABC");
-        let style = &f.page.blocks[0].runs[0].style;
+        let style = &f.page.blocks[0].text_runs()[0].style;
         assert_eq!(style.fg, crate::css::color("red"));
         assert_eq!(style.size, Some(26.));
     }
@@ -1029,7 +1253,7 @@ mod tests {
         .unwrap();
         let frame = frame(&mut s).unwrap();
         assert_eq!(frame.page.title, "remote script ran");
-        assert_eq!(frame.logs, ["undefined undefined undefined undefined"])
+        assert_eq!(frame.logs, ["function undefined undefined undefined"])
     }
     #[test]
     fn csp_unsafe_inline_is_ignored_when_nonce_or_hash_is_present() {
@@ -1081,6 +1305,58 @@ mod tests {
         assert_eq!(frame(&mut s).unwrap().page.title, "safe");
     }
     #[test]
+    fn document_prototypes_fragments_and_script_errors_are_compatible() {
+        let html=r##"<title>before</title><main id="app"></main>
+          <script>throw new ReferenceError("ordinary failure")</script>
+          <script>
+            if (!(document instanceof Document) || !(document instanceof HTMLDocument) ||
+                document instanceof Element || document.nodeType!==Node.DOCUMENT_NODE) throw Error("document");
+            const fragment=document.createDocumentFragment();
+            const item=document.createElement("span"); item.id="item"; item.innerHTML='<b title="a > b">A &amp; B</b>';
+            fragment.appendChild(item);
+            document.getElementById("app").appendChild(fragment);
+            if (fragment.childNodes.length || !(item instanceof HTMLSpanElement) ||
+                item.firstChild.getAttribute("title")!=="a > b" ||
+                item.textContent!=="A & B" || item.ownerDocument!==document ||
+                document.querySelectorAll("#item").item(0)!==item) throw Error("nodes");
+            const clone=item.cloneNode(true); clone.id="clone"; item.after(clone);
+            document.title=document.currentScript instanceof HTMLScriptElement?"ok":"bad";
+          </script>"##;
+        run(html,"https://example.org/",&[],&Default::default(),&[],|json,_|{
+            let snapshot:Snapshot=serde_json::from_str(json).unwrap();
+            assert_eq!(crate::html::find_text(&snapshot.root,"title").as_deref(),Some("ok"));
+            assert!(snapshot.logs.iter().any(|line|line.contains("ordinary failure")));
+            let mut count=0;snapshot.root.visit(&mut |el|if el.attr("id")==Some("clone"){count+=1});
+            assert_eq!(count,1);
+            Ok(None)
+        }).unwrap();
+    }
+
+    #[test]
+    fn dynamic_script_requests_execute_with_current_script_and_load_event() {
+        let html=r#"<title>initial</title><script>
+            const script=document.createElement("script");
+            script.src="/chunk.js";
+            script.onload=()=>document.title+=" loaded";
+            document.head.appendChild(script);
+        </script>"#;
+        let mut frames=0;
+        run(html,"https://example.org/",&[],&Default::default(),&[],|json,_|{
+            let snapshot:Snapshot=serde_json::from_str(json).unwrap();
+            frames+=1;
+            if frames==1{
+                assert_eq!(snapshot.requests.len(),1);
+                assert_eq!(snapshot.requests[0].purpose,"script");
+                Ok(Some(WorkerAction::Network(r#"[{"id":1,"ok":true,"status":200,"body":"document.title=document.currentScript instanceof HTMLScriptElement?'chunk':'bad'"}]"#.into())))
+            }else{
+                assert_eq!(crate::html::find_text(&snapshot.root,"title").as_deref(),Some("chunk loaded"));
+                Ok(None)
+            }
+        }).unwrap();
+        assert_eq!(frames,2);
+    }
+
+    #[test]
     fn exceptions_reported() {
         let mut s = session("<script>throw new Error('test exception')</script>");
         assert_eq!(frame(&mut s).err().unwrap(), "test exception");
@@ -1091,23 +1367,34 @@ mod tests {
 mod isolation {
     use super::*;
     use std::time::Duration;
-    fn start() -> Session {
+    fn start() -> (Session,u32) {
         let mut s=Session::start(LAB.into(),Arc::new(Source{html:"<button id='b'>Run</button><script>document.getElementById('b').onclick=()=>document.title='alive'</script>".into(),..Default::default()}),Default::default()).unwrap();
         let f = s.rx.recv_timeout(Duration::from_secs(6)).unwrap().unwrap();
         assert_eq!(f.page.title, LAB);
         s.busy = false;
-        s
+        fn button_id(blocks:&[crate::render::Block])->Option<u32>{
+            for block in blocks {
+                match &block.kind {
+                    crate::render::Kind::Button{id,..}=>return Some(*id),
+                    crate::render::Kind::Group(children)=>if let Some(id)=button_id(children){return Some(id)},
+                    _=>{}
+                }
+            }
+            None
+        }
+        let id=button_id(&f.page.blocks).expect("button event");
+        (s,id)
     }
     #[test]
     fn two_processes_crash_one_and_restart() {
-        let a = start();
-        let mut b = start();
+        let (a,_) = start();
+        let (mut b,button) = start();
         let pid = a.pid.load(Ordering::Acquire);
         assert_ne!(pid, b.pid.load(Ordering::Acquire));
         assert_ne!(pid, std::process::id());
         a.crash();
         assert!(a.rx.recv_timeout(Duration::from_secs(4)).unwrap().is_err());
-        b.click(2);
+        b.click(button);
         assert_eq!(
             b.rx.recv_timeout(Duration::from_secs(4))
                 .unwrap()
@@ -1116,13 +1403,13 @@ mod isolation {
                 .title,
             "alive"
         );
-        let c = start();
+        let (c,_) = start();
         assert_ne!(pid, c.pid.load(Ordering::Acquire));
     }
     #[test]
     fn twenty_shutdown_cycles_reap_children() {
         for _ in 0..20 {
-            let mut s = start();
+            let (mut s,_) = start();
             let pid = s.pid.load(Ordering::Acquire);
             assert!(pid > 0);
             let thread = s.thread.take().unwrap();
@@ -1135,12 +1422,12 @@ mod isolation {
     #[cfg(target_os = "linux")]
     #[test]
     fn watchdog_reaps_unresponsive_child() {
-        let mut s = start();
+        let (mut s,button) = start();
         let pid = s.pid.load(Ordering::Acquire);
         // This test stops only its own just-spawned worker, outside the JS interrupt mechanism.
         assert!(pid > 1);
         assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
-        s.click(2);
+        s.click(button);
         let result = s.rx.recv_timeout(Duration::from_secs(6)).unwrap();
         assert!(result.err().unwrap().contains("3 секунды"));
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());

@@ -25,15 +25,24 @@ pub enum Kind {
     Form {
         action: String,
         fields: Vec<Field>,
-        submit: String,
+        buttons: Vec<SubmitButton>,
+        can_submit: bool,
     },
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SvgImage {
     pub width: f32,
     pub height: f32,
     pub view_box: [f32; 4],
     pub shapes: Vec<SvgShape>,
+    pub raster: Option<std::sync::Arc<egui::ColorImage>>,
+    pub texture: Option<egui::TextureHandle>,
+}
+impl std::fmt::Debug for SvgImage{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("SvgImage").field("width",&self.width).field("height",&self.height)
+            .field("view_box",&self.view_box).field("shapes",&self.shapes).field("rasterized",&self.raster.is_some()).finish()
+    }
 }
 #[derive(Debug, Clone)]
 pub enum SvgShape {
@@ -43,12 +52,29 @@ pub enum SvgShape {
     Polygon { points: Vec<[f32;2]>, fill: Option<egui::Color32>, stroke: Option<egui::Color32>, stroke_width: f32, closed: bool },
 }
 #[derive(Debug, Clone)]
+pub enum FieldControl {
+    Text,
+    Password,
+    Select(Vec<(String,String)>),
+    Checkbox,
+    Radio,
+}
+#[derive(Debug, Clone)]
+pub struct SubmitButton {
+    pub key: String,
+    pub value: String,
+    pub label: String,
+}
+#[derive(Debug, Clone)]
 pub struct Field {
     pub key: String,
     pub hint: String,
     pub value: String,
     pub hidden: bool,
     pub required: bool,
+    pub control: FieldControl,
+    pub checked: bool,
+    pub width: f32,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Block {
@@ -57,6 +83,15 @@ pub struct Block {
     pub runs: Vec<Run>,
     pub anchor: Option<String>,
 }
+#[cfg(test)]
+impl Block {
+    pub fn text_runs(&self)->Vec<&Run>{
+        match &self.kind {
+            Kind::Group(children)=>children.iter().flat_map(Block::text_runs).collect(),
+            _=>self.runs.iter().collect(),
+        }
+    }
+}
 #[derive(Debug, Clone, Default)]
 pub struct Page {
     pub scripts_blocked: bool,
@@ -64,6 +99,7 @@ pub struct Page {
     pub viewport: crate::css::Viewport,
     /// Canvas background inherited from the root element (CSS paints it across the viewport).
     pub canvas_bg: Option<egui::Color32>,
+    pub canvas_background: Vec<crate::css::background::Layer>,
     pub source: Option<std::sync::Arc<crate::javascript::Source>>,
     pub title: String,
     pub url: String,

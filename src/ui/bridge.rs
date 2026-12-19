@@ -11,7 +11,7 @@ const MAX_MSG: usize = 65536;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
-    Show { id: u64, url: String, live: Vec<u64>, epoch: u64 },
+    Show { id: u64, url: String, live: Vec<u64>, epoch: u64, #[serde(default)] history: String },
     Viewport { width: u32, height: u32 },
     Reload,
     Input { epoch: u64, kind: String, #[serde(default)] x: f32, #[serde(default)] y: f32,
@@ -28,6 +28,14 @@ fn emit(v: Value) -> io::Result<()> {
 }
 fn url_ok(url: &str) -> bool {
     url.len() <= 8192 && (matches!(url.split('#').next(), Some(GUIDE | LAB)) || crate::net::allowed(url).is_ok())
+}
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    matches!(a.scheme(), "http" | "https")
+        && a.origin() == b.origin()
+        && matches!(b.scheme(), "http" | "https")
 }
 fn id_json(id: egui::TextureId) -> String {
     match id { egui::TextureId::Managed(n) => format!("m{n}"), egui::TextureId::User(n) => format!("u{n}") }
@@ -111,13 +119,24 @@ pub fn run() -> io::Result<()> {
         let wait=if dirty || follow_up>0 {Duration::from_millis(16)} else if app.tabs.iter().any(|t|t.loading || (active==Some(t.id) && t.js.is_some())) {Duration::from_millis(32)} else {Duration::from_millis(250)};
         match rx.recv_timeout(wait) {
             Ok(Command::Quit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-            Ok(Command::Show{id,url,live,epoch:e})=>{
+            Ok(Command::Show{id,url,live,epoch:e,history})=>{
                 active=None;epoch=e;events.clear();events.push(Event::PointerGone);events.push(Event::ModifiersChanged(Modifiers::default()));modifiers=Modifiers::default();
                 app.tabs.retain(|t|live.contains(&t.id));
                 if !url.is_empty() && live.len()<=512 && live.contains(&id) && url_ok(&url) {
                     if let Some(i)=app.tabs.iter().position(|t|t.id==id) {
                         app.active=i;
-                        if app.tabs[i].address!=url {app.navigate(url,Navigation::Visit,&ctx)}
+                        if app.tabs[i].address!=url {
+                            let mode=match history.as_str() {
+                                "push_state"|"replace_state"
+                                    if same_origin(&app.tabs[i].address,&url) =>
+                                {
+                                    if history=="push_state" {Navigation::PushState}
+                                    else {Navigation::ReplaceState}
+                                }
+                                _=>Navigation::Visit,
+                            };
+                            app.navigate(url,mode,&ctx)
+                        }
                     } else {
                         if app.tabs.len()>=MAX_TABS {app.tabs.remove(0);}
                         app.active=app.tabs.len();let mut tab=Tab::default();tab.id=id;app.tabs.push(tab);app.navigate(url,Navigation::Visit,&ctx);
@@ -126,7 +145,9 @@ pub fn run() -> io::Result<()> {
                     app.tabs[app.active].epoch=epoch;
                     app.tabs[app.active].start_remote_js_if_needed(&ctx);
                     dirty=true;follow_up=2;
-                    emit(json!({"type":"loading","id":id,"epoch":epoch}))?;
+                    if !matches!(history.as_str(),"push_state"|"replace_state") {
+                        emit(json!({"type":"loading","id":id,"epoch":epoch}))?;
+                    }
                 }
                 for t in &mut app.tabs {if let Some(js)=&mut t.js {js.set_visible(active==Some(t.id));}}
             },
@@ -154,7 +175,22 @@ pub fn run() -> io::Result<()> {
             },
             Err(mpsc::RecvTimeoutError::Timeout)=>{}
         }
-        for t in &mut app.tabs {if t.poll_js() && active==Some(t.id){dirty=true;follow_up=2;}}
+        for t in &mut app.tabs {
+            let (changed,navigation)=t.poll_js();
+            if changed && active==Some(t.id){dirty=true;follow_up=2;}
+            if let Some(navigation)=navigation {
+                if active==Some(t.id) {
+                    let kind=match navigation.kind {
+                        javascript::NavigationKind::Visit=>"visit",
+                        javascript::NavigationKind::Replace=>"replace",
+                        javascript::NavigationKind::Reload=>"reload",
+                        javascript::NavigationKind::PushState=>"push_state",
+                        javascript::NavigationKind::ReplaceState=>"replace_state",
+                    };
+                    emit(json!({"type":"js_navigation","id":t.id,"epoch":t.epoch,"kind":kind,"url":navigation.url}))?;
+                }
+            }
+        }
         while let Ok(Message(job,msg))=app.pool.rx.try_recv() {
             if let Some(t)=app.tabs.iter_mut().find(|t|t.job==job) {
                 let id=t.id;

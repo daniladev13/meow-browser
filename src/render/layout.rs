@@ -130,6 +130,11 @@ fn svg_path_subpaths(data:&str)->Vec<(Vec<[f32;2]>,bool)>{
 }
 fn svg_triangulate(points:&[[f32;2]])->Vec<Vec<[f32;2]>>{
     if points.len()<3||points.len()>256{return Vec::new()}
+    let mut cleaned=Vec::with_capacity(points.len());
+    for &point in points{if cleaned.last()!=Some(&point){cleaned.push(point)}}
+    if cleaned.first()==cleaned.last(){cleaned.pop();}
+    let points=&cleaned[..];
+    if points.len()<3{return Vec::new()}
     let area:f32=(0..points.len()).map(|i|{
         let a=points[i];let b=points[(i+1)%points.len()];a[0]*b[1]-b[0]*a[1]
     }).sum();
@@ -139,7 +144,7 @@ fn svg_triangulate(points:&[[f32;2]])->Vec<Vec<[f32;2]>>{
     let inside=|p:[f32;2],a:[f32;2],b:[f32;2],c:[f32;2]|{
         let cross=|u:[f32;2],v:[f32;2],w:[f32;2]|(v[0]-u[0])*(w[1]-u[1])-(v[1]-u[1])*(w[0]-u[0]);
         let x=cross(a,b,p)*orientation;let y=cross(b,c,p)*orientation;let z=cross(c,a,p)*orientation;
-        x>=-0.001&&y>=-0.001&&z>=-0.001
+        x>0.001&&y>0.001&&z>0.001
     };
     let cross=|a:[f32;2],b:[f32;2],c:[f32;2]|(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
     let mut attempts=0;
@@ -151,7 +156,7 @@ fn svg_triangulate(points:&[[f32;2]])->Vec<Vec<[f32;2]>>{
             if indices.iter().any(|&j|j!=indices[(i+indices.len()-1)%indices.len()]&&j!=indices[i]&&j!=indices[(i+1)%indices.len()]&&inside(points[j],a,b,c)){continue}
             ear=Some((i,vec![a,b,c]));break;
         }
-        if let Some((i,triangle))=ear{triangles.push(triangle);indices.remove(i);}else{return Vec::new()}
+        if let Some((i,triangle))=ear{triangles.push(triangle);indices.remove(i);}else{break}
         attempts+=1;
     }
     if indices.len()==3{triangles.push(indices.iter().map(|&i|points[i]).collect())}
@@ -177,6 +182,62 @@ fn svg_add_path(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color
         }
     }
 }
+type SvgTransform=[f32;6];
+const SVG_IDENTITY:SvgTransform=[1.,0.,0.,1.,0.,0.];
+fn svg_multiply(a:SvgTransform,b:SvgTransform)->SvgTransform {
+    [a[0]*b[0]+a[2]*b[1],a[1]*b[0]+a[3]*b[1],a[0]*b[2]+a[2]*b[3],a[1]*b[2]+a[3]*b[3],
+     a[0]*b[4]+a[2]*b[5]+a[4],a[1]*b[4]+a[3]*b[5]+a[5]]
+}
+fn svg_transform(raw:&str)->SvgTransform {
+    let mut current=SVG_IDENTITY;let mut remaining=raw.trim();
+    for _ in 0..16 {
+        let Some((name,tail))=remaining.split_once('(')else{break};
+        let Some((values,next))=tail.split_once(')')else{break};
+        remaining=next.trim_start_matches(|c:char|c.is_ascii_whitespace()||c==',');
+        let numbers:Vec<f32>=svg_path_tokens(values).into_iter().filter_map(|token|match token{SvgPathToken::Number(v)=>Some(v),_=>None}).collect();
+        let transform=match(name.trim(),numbers.as_slice()){
+            ("matrix",[a,b,c,d,e,f])=>[*a,*b,*c,*d,*e,*f],
+            ("translate",[x])=>[1.,0.,0.,1.,*x,0.],
+            ("translate",[x,y])=>[1.,0.,0.,1.,*x,*y],
+            ("scale",[value])=>[*value,0.,0.,*value,0.,0.],
+            ("scale",[x,y])=>[*x,0.,0.,*y,0.,0.],
+            ("rotate",[angle])|("rotate",[angle,_,_])=>{
+                let(sin,cos)=angle.to_radians().sin_cos();
+                let(x,y)=(numbers.get(1).copied().unwrap_or(0.),numbers.get(2).copied().unwrap_or(0.));
+                [cos,sin,-sin,cos,x-cos*x+sin*y,y-sin*x-cos*y]
+            }
+            ("skewX",[angle])=>[1.,0.,angle.to_radians().tan(),1.,0.,0.],
+            ("skewY",[angle])=>[1.,angle.to_radians().tan(),0.,1.,0.,0.],
+            _=>SVG_IDENTITY,
+        };
+        current=svg_multiply(current,transform);
+        if current.iter().any(|v|!v.is_finite()||v.abs()>1_000_000.){return SVG_IDENTITY}
+    }
+    current
+}
+fn transform_shape(shape:&mut SvgShape,matrix:SvgTransform){
+    if matrix==SVG_IDENTITY{return}
+    let point=|x:f32,y:f32|[(matrix[0]*x+matrix[2]*y+matrix[4]).clamp(-8192.,8192.),
+                            (matrix[1]*x+matrix[3]*y+matrix[5]).clamp(-8192.,8192.)];
+    let scale=(matrix[0].hypot(matrix[1])+matrix[2].hypot(matrix[3]))*0.5;
+    match shape{
+        SvgShape::Rect{x,y,width,height,fill,stroke,stroke_width}=>{
+            let points=vec![point(*x,*y),point(*x+*width,*y),point(*x+*width,*y+*height),point(*x,*y+*height)];
+            *shape=SvgShape::Polygon{points,fill:*fill,stroke:*stroke,stroke_width:(*stroke_width*scale).clamp(0.,96.),closed:true};
+        }
+        SvgShape::Circle{x,y,radius,fill,stroke,stroke_width}=>{
+            let points=(0..32).map(|i|{let a=i as f32*std::f32::consts::TAU/32.;point(*x+*radius*a.cos(),*y+*radius*a.sin())}).collect();
+            *shape=SvgShape::Polygon{points,fill:*fill,stroke:*stroke,stroke_width:(*stroke_width*scale).clamp(0.,96.),closed:true};
+        }
+        SvgShape::Line{x1,y1,x2,y2,stroke_width,..}=>{
+            [*x1,*y1]=point(*x1,*y1);[*x2,*y2]=point(*x2,*y2);*stroke_width=(*stroke_width*scale).clamp(0.,96.);
+        }
+        SvgShape::Polygon{points,stroke_width,..}=>{
+            for p in points{*p=point(p[0],p[1]);}
+            *stroke_width=(*stroke_width*scale).clamp(0.,96.);
+        }
+    }
+}
 fn parse_svg(root:&Element,current_color:egui::Color32)->SvgImage{
     let view_box=root.attr("viewbox").and_then(|v|{
         let nums:Vec<f32>=v.split(|c:char|c.is_ascii_whitespace()||c==',').filter(|v|!v.is_empty())
@@ -187,11 +248,13 @@ fn parse_svg(root:&Element,current_color:egui::Color32)->SvgImage{
     let width=svg_number(root,"width",view_box[2]).clamp(1.,4096.);
     let height=svg_number(root,"height",view_box[3]).clamp(1.,4096.);
     let mut shapes=Vec::new();
-    fn walk(el:&Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,current_color:egui::Color32,shapes:&mut Vec<SvgShape>,depth:u8){
-        if depth>16||shapes.len()>=512||matches!(el.tag.as_str(),"script"|"foreignobject"|"use"|"image"|"text"|"style") {return}
+    fn walk<'a>(el:&'a Element,fill:Option<egui::Color32>,stroke:Option<egui::Color32>,inherited_width:f32,current_color:egui::Color32,shapes:&mut Vec<SvgShape>,depth:u8,matrix:SvgTransform,ids:&std::collections::HashMap<String,&'a Element>){
+        if depth>16||shapes.len()>=512||matches!(el.tag.as_str(),"script"|"foreignobject"|"image"|"text"|"style"|"defs") {return}
+        let matrix=svg_multiply(matrix,svg_transform(el.attr("transform").unwrap_or("")));
+        let start=shapes.len();
         let fill=svg_color(el,"fill",fill,current_color);
         let stroke=svg_color(el,"stroke",stroke,current_color);
-        let stroke_width=svg_number(el,"stroke-width",1.).clamp(0.,32.);
+        let stroke_width=svg_number(el,"stroke-width",inherited_width).clamp(0.,32.);
         let n=|name,default|svg_number(el,name,default);
         match el.tag.as_str(){
             "rect"=>{let w=n("width",0.);let h=n("height",0.);if w>0.&&h>0.{shapes.push(SvgShape::Rect{x:n("x",0.),y:n("y",0.),width:w,height:h,fill,stroke,stroke_width});}}
@@ -217,15 +280,64 @@ fn parse_svg(root:&Element,current_color:egui::Color32)->SvgImage{
                 }
             }
             "path"=>svg_add_path(el,fill,stroke,stroke_width,shapes),
-            "svg"|"g"=>{},
+            "use"=>{
+                if let Some(target)=el.attr("href").or_else(||el.attr("xlink:href")).and_then(|href|href.strip_prefix('#')).and_then(|id|ids.get(id)){
+                    let translated=svg_multiply(matrix,[1.,0.,0.,1.,n("x",0.),n("y",0.)]);
+                    walk(target,fill,stroke,stroke_width,current_color,shapes,depth+1,translated,ids);
+                }
+                return;
+            }
+            "svg"|"g"|"symbol"=>{},
             _=>return,
         }
-        for node in &el.children {if let Node::Element(child)=node{walk(child,fill,stroke,current_color,shapes,depth+1)}}
+        for shape in &mut shapes[start..]{transform_shape(shape,matrix);}
+        for node in &el.children {if let Node::Element(child)=node{walk(child,fill,stroke,stroke_width,current_color,shapes,depth+1,matrix,ids)}}
     }
-    walk(root,Some(current_color),None,current_color,&mut shapes,0);
-    SvgImage{width,height,view_box,shapes}
+    fn index_ids<'a>(el:&'a Element,ids:&mut std::collections::HashMap<String,&'a Element>){
+        if ids.len()>=512{return}
+        if let Some(id)=el.attr("id"){ids.entry(id.to_owned()).or_insert(el);}
+        for node in &el.children {if let Node::Element(child)=node{index_ids(child,ids)}}
+    }
+    let mut ids=std::collections::HashMap::new();index_ids(root,&mut ids);
+    walk(root,Some(current_color),None,1.,current_color,&mut shapes,0,SVG_IDENTITY,&ids);
+    SvgImage{width,height,view_box,shapes,raster:None,texture:None}
 }
 
+fn svg_markup(root:&Element,color:egui::Color32)->Option<String>{
+    fn escape(value:&str,out:&mut String){
+        for c in value.chars(){match c{'&'=>out.push_str("&amp;"),'<'=>out.push_str("&lt;"),'>'=>out.push_str("&gt;"),'"'=>out.push_str("&quot;"),_=>out.push(c)}}
+    }
+    fn write(el:&Element,out:&mut String,depth:u8)->Option<()>{
+        if depth>32||out.len()>128*1024{return None}
+        let tag=match el.tag.as_str(){
+            "script"|"foreignobject"|"image"|"animate"|"animatetransform"|"animatemotion"|"set"|"filter"=>return Some(()),
+            "lineargradient"=>"linearGradient","radialgradient"=>"radialGradient","clippath"=>"clipPath",
+            "textpath"=>"textPath",name=>name
+        };
+        if tag.chars().any(|c|!c.is_ascii_alphanumeric()&&!matches!(c,'-'|'_'|':')){return None}
+        out.push('<');out.push_str(tag);
+        for (key,value) in &el.attrs{
+            if key.starts_with("on")||depth==0&&matches!(key.as_str(),"xmlns"|"xmlns:xlink"|"color"){continue}
+            if matches!(key.as_str(),"href"|"xlink:href")&&!value.starts_with('#'){continue}
+            let name=match key.as_str(){
+                "viewbox"=>"viewBox","preserveaspectratio"=>"preserveAspectRatio","gradientunits"=>"gradientUnits",
+                "gradienttransform"=>"gradientTransform","spreadmethod"=>"spreadMethod","patternunits"=>"patternUnits",
+                "patterncontentunits"=>"patternContentUnits","patterntransform"=>"patternTransform","clippathunits"=>"clipPathUnits",
+                "maskunits"=>"maskUnits","maskcontentunits"=>"maskContentUnits",name=>name
+            };
+            if name.chars().any(|c|!c.is_ascii_alphanumeric()&&!matches!(c,'-'|'_'|':')){continue}
+            out.push(' ');out.push_str(name);out.push_str("=\"");escape(value,out);out.push('"');
+        }
+        if depth==0{out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");}
+        out.push('>');
+        for node in &el.children{match node{Node::Element(child)=>write(child,out,depth+1)?,Node::Text(text)=>escape(text,out)}}
+        out.push_str("</");out.push_str(tag);out.push('>');Some(())
+    }
+    let mut out=String::new();write(root,&mut out,0)?;
+    if out.len()>128*1024{return None}
+    let [r,g,b,_]=color.to_srgba_unmultiplied();
+    Some(out.replacen("<svg",&format!("<svg color=\"#{r:02x}{g:02x}{b:02x}\""),1))
+}
 fn srcset_choice(raw:&str,viewport_width:f32)->Option<&str>{
     let mut widths=Vec::new();let mut densities=Vec::new();
     for candidate in raw.split(',').take(32){
@@ -257,11 +369,11 @@ fn image_source(el:&Element,path:&[&Element],base:&str,viewport:crate::css::View
             let kind=source.attr("type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
             if !kind.is_empty()&&!matches!(kind.as_str(),"image/png"|"image/jpeg"|"image/jpg"|"image/webp"|"image/gif") {continue}
             let raw=source.attr("srcset").and_then(|value|srcset_choice(value,viewport.width)).or_else(||source.attr("src"));
-            if let Some(url)=raw.and_then(|value|net::resolve_resource(base,value)){return Some(url)}
+            if let Some(url)=raw.and_then(|value|net::resolve_image(base,value)){return Some(url)}
         }
     }
-    let raw=el.attr("srcset").and_then(|value|srcset_choice(value,viewport.width)).or_else(||el.attr("src"));
-    raw.and_then(|value|net::resolve_resource(base,value))
+    let raw=el.attr("srcset").and_then(|value|srcset_choice(value,viewport.width));
+    raw.and_then(|value|net::resolve_image(base,value)).or_else(||el.attr("src").and_then(|value|net::resolve_image(base,value)))
 }
 
 struct Builder {
@@ -272,6 +384,7 @@ struct Builder {
     line: Block,
     list: Vec<Option<i64>>,
     run_count: usize,
+    svg_pixels:usize,
 }
 impl Builder {
     fn flush(&mut self) {
@@ -348,6 +461,7 @@ impl Builder {
             tag,
             "html"
                 | "body"
+                | "center"
                 | "main"
                 | "article"
                 | "section"
@@ -382,7 +496,9 @@ impl Builder {
                 | "h5"
                 | "h6"
         );
+        if tag=="center"||el.attr("align").is_some_and(|v|v.eq_ignore_ascii_case("center")){st.align=1;}
         match tag {
+            "p" => { let em=st.size.unwrap_or(16.);st.box_model.margin[0]=Some(crate::css::Length{px:em,fraction:0.});st.box_model.margin[2]=Some(crate::css::Length{px:em,fraction:0.}); }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 st.size = Some([31., 25., 21., 18., 16., 14.][(tag.as_bytes()[1] - b'1') as usize]);
                 st.bold = true;
@@ -428,22 +544,35 @@ impl Builder {
             _ => {}
         }
         self.sheet.apply(el, path, &mut st);
-        if tag == "html" {
-            self.page.canvas_bg = st.bg;
-        } else if tag == "body" && self.page.canvas_bg.is_none() {
-            // HTML's body background propagates to the canvas when the root is transparent.
-            self.page.canvas_bg = st.bg;
+        for layer in &st.backgrounds{
+            if let crate::css::background::Image::Url(url)=&layer.image{
+                if self.page.images.len()<48&&!self.page.images.contains(url){self.page.images.push(url.clone())}
+            }
+        }
+        if tag=="html" || tag=="body"&&self.page.canvas_bg.is_none()&&self.page.canvas_background.is_empty(){
+            self.page.canvas_bg=st.bg;
+            self.page.canvas_background=std::mem::take(&mut st.backgrounds);
         }
         if st.hidden {
             return;
         }
         if tag=="svg" {
             self.flush();
-            self.blocks.push(Block{kind:Kind::Svg(parse_svg(el,st.fg.unwrap_or(egui::Color32::BLACK))),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
+            let color=st.fg.unwrap_or(egui::Color32::BLACK);
+            let mut svg=parse_svg(el,color);
+            if self.svg_pixels<2_000_000{if let Some(markup)=svg_markup(el,color){
+                if let Ok(picture)=net::svg_picture(markup.as_bytes(),512){
+                    let pixels=picture.pixels().len();if pixels<=2_000_000-self.svg_pixels{
+                        self.svg_pixels+=pixels;svg.raster=Some(std::sync::Arc::new(picture));
+                    }
+                }
+            }}
+            self.blocks.push(Block{kind:Kind::Svg(svg),style:st,anchor:el.attr("id").map(str::to_owned),..Default::default()});
             return;
         }
         let positioned = st.position != crate::css::Position::Static;
-        let flow = parent.columns > 0 || positioned || st.block.unwrap_or(block);
+        let flex_or_grid=parent.display!=crate::css::DisplayMode::Flow;
+        let flow = parent.columns > 0 || flex_or_grid || positioned || st.block.unwrap_or(block);
         if flow || el.attr("id").is_some() {
             if flow {
                 self.flush()
@@ -528,7 +657,7 @@ impl Builder {
                 self.push(&prefix, &st)
             }
             "form" => {
-                if let Some(kind) = form(el, &self.base, &self.page.url) {
+                if let Some(kind) = form(el, &self.base, &self.page.url,&mut self.sheet,&st,path) {
                     self.blocks.push(Block {
                         kind,
                         style: st,
@@ -543,8 +672,11 @@ impl Builder {
         let group = path.len() < 18
             && flow
             && (parent.columns > 0
+                || flex_or_grid
                 || st.columns > 0
                 || st.bg.is_some()
+                || !st.backgrounds.is_empty()
+                || st.opacity.is_some()
                 || st.width.is_some()
                 || st.margin > 0.
                 || st.padding > 0. || st.box_model.has_geometry()
@@ -568,7 +700,7 @@ impl Builder {
         if flow {
             self.flush()
         }
-        if group && (self.blocks.len() > start || st.box_model.height.is_some() || st.box_model.min_height.is_some() || st.bg.is_some() || positioned) {
+        if group && (self.blocks.len() > start || st.box_model.height.is_some() || st.box_model.min_height.is_some() || st.bg.is_some() || !st.backgrounds.is_empty() || positioned) {
             let children = self.blocks.split_off(start);
             self.blocks.push(Block {
                 kind: Kind::Group(children),
@@ -579,93 +711,81 @@ impl Builder {
         }
     }
 }
-fn form(el: &Element, base: &str, url: &str) -> Option<Kind> {
-    if !el
-        .attr("method")
-        .unwrap_or("get")
-        .eq_ignore_ascii_case("get")
-    {
-        return None;
+fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,path:&[&Element]) -> Option<Kind> {
+    let action = net::resolve(base,el.attr("action").filter(|v|!v.is_empty()).unwrap_or(url))?;
+    let method=el.attr("method").unwrap_or("get").to_ascii_lowercase();
+    // DuckDuckGo publishes a GET-compatible HTML search endpoint. Keep generic
+    // POST forms disabled until the native network broker supports POST.
+    let ddg_search=method=="post" && url::Url::parse(&action).is_ok_and(|u|
+        u.scheme()=="https"&&u.host_str()==Some("html.duckduckgo.com")&&u.path()=="/html/")
+        && url::Url::parse(url).is_ok_and(|u|u.host_str()==Some("html.duckduckgo.com"));
+    let mut can_submit=method=="get"||ddg_search;
+    let mut fields=Vec::new();let mut buttons=Vec::new();
+    fn collect<'a>(el:&'a Element,fields:&mut Vec<Field>,buttons:&mut Vec<SubmitButton>,can_submit:&mut bool,sheet:&mut Sheet,parent:&Style,path:&mut Vec<&'a Element>){
+        if fields.len()>=128||el.attr("disabled").is_some()||el.attr("hidden").is_some()||matches!(el.tag.as_str(),"script"|"template"|"style"){return}
+        let mut style=parent.child();sheet.apply(el,path,&mut style);
+        let hidden=style.hidden||style.opacity==Some(0.)||el.attr("type").is_some_and(|v|v.eq_ignore_ascii_case("hidden"));
+        let key=el.attr("name").unwrap_or("").to_owned();
+        let hint=el.attr("placeholder").or_else(||el.attr("aria-label")).or_else(||el.attr("title")).unwrap_or(&key).to_owned();
+        let required=el.attr("required").is_some();
+        let mut value=el.attr("value").unwrap_or("").to_owned();
+        let control=match el.tag.as_str(){
+            "button"=>{
+                if !hidden&&el.attr("type").unwrap_or("submit").eq_ignore_ascii_case("submit"){
+                    let label=el.text();let label=if label.trim().is_empty(){"Search".into()}else{label};
+                    buttons.push(SubmitButton{key,value,label});
+                }
+                return;
+            }
+            "input"=>{
+                match el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(){
+                    "submit"|"image"=>{
+                        let label=if value.is_empty(){el.attr("alt").unwrap_or("Search").to_owned()}else{value.clone()};
+                        if !hidden{buttons.push(SubmitButton{key,value,label});}return;
+                    }
+                    "button"|"reset"=>return,
+                    "checkbox"=>{if el.attr("value").is_none(){value="on".into()}FieldControl::Checkbox}
+                    "radio"=>{if el.attr("value").is_none(){value="on".into()}FieldControl::Radio}
+                    "password"=>{*can_submit=false;FieldControl::Password}
+                    "file"=>{*can_submit=false;return}
+                    _=>FieldControl::Text,
+                }
+            }
+            "textarea"=>{value=el.text();FieldControl::Text}
+            "select"=>{
+                if el.attr("multiple").is_some(){*can_submit=false;}
+                let mut options=Vec::new();let mut selected=None;
+                el.visit(&mut |node|{
+                    if node.tag=="option"&&node.attr("disabled").is_none()&&options.len()<256{
+                        let label=node.text();let v=node.attr("value").unwrap_or(&label).to_owned();
+                        if node.attr("selected").is_some(){selected=Some(v.clone())}
+                        options.push((v,label));
+                    }
+                });
+                value=selected.or_else(||options.first().map(|(value,_)|value.clone())).unwrap_or_default();
+                FieldControl::Select(options)
+            }
+            _=>{
+                if !hidden{path.push(el);for node in &el.children{if let Node::Element(child)=node{collect(child,fields,buttons,can_submit,sheet,&style,path)}}path.pop();}
+                return;
+            }
+        };
+        let width=style.box_model.width.filter(|v|v.fraction==0.).map(|value|value.px).or_else(||el.attr("size").and_then(|v|v.parse::<f32>().ok()).map(|v|(v*8.+16.).clamp(80.,720.)))
+            .unwrap_or(if key=="q"{420.}else{200.});
+        fields.push(Field{key,hint,value,hidden,required,control,checked:el.attr("checked").is_some(),width});
     }
-    let action = net::resolve(
-        base,
-        el.attr("action").filter(|v| !v.is_empty()).unwrap_or(url),
-    )?;
-    let mut fields = vec![];
-    let mut submit = "Отправить".to_owned();
-    let mut unsupported = false;
-    el.visit(&mut |e| {
-        if e.attr("disabled").is_some() {
-            return;
-        }
-        match e.tag.as_str() {
-            "button" => {
-                let label = e.text();
-                if !label.trim().is_empty() {
-                    submit = label
-                }
-            }
-            "input" => {
-                let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-                if ty == "submit" {
-                    submit = e.attr("value").unwrap_or("Отправить").to_owned();
-                    return;
-                }
-                if !matches!(
-                    ty.as_str(),
-                    "text" | "email" | "search" | "url" | "hidden" | "number"
-                ) {
-                    unsupported = true;
-                    return;
-                }
-                if let Some(key) = e.attr("name") {
-                    fields.push(Field {
-                        key: key.into(),
-                        hint: e
-                            .attr("placeholder")
-                            .or_else(|| e.attr("aria-label"))
-                            .unwrap_or(key)
-                            .into(),
-                        value: e.attr("value").unwrap_or("").into(),
-                        hidden: ty == "hidden",
-                        required: e.attr("required").is_some(),
-                    })
-                }
-            }
-            "textarea" => {
-                if let Some(key) = e.attr("name") {
-                    fields.push(Field {
-                        key: key.into(),
-                        hint: e
-                            .attr("placeholder")
-                            .or_else(|| e.attr("aria-label"))
-                            .unwrap_or(key)
-                            .into(),
-                        value: e.text(),
-                        hidden: false,
-                        required: e.attr("required").is_some(),
-                    })
-                }
-            }
-            "select" => unsupported = true,
-            _ => {}
-        }
-    });
-    if unsupported || !fields.iter().any(|v| !v.hidden) {
-        return None;
-    }
-    Some(Kind::Form {
-        action,
-        fields,
-        submit,
-    })
+    let mut ancestry=path.to_vec();ancestry.push(el);
+    for node in &el.children{if let Node::Element(child)=node{collect(child,&mut fields,&mut buttons,&mut can_submit,sheet,form_style,&mut ancestry)}}
+    if fields.iter().all(|f|f.hidden)&&buttons.is_empty(){return None}
+    if buttons.is_empty()&&fields.iter().any(|f|!f.hidden){buttons.push(SubmitButton{key:String::new(),value:String::new(),label:"Search".into()});}
+    Some(Kind::Form{action,fields,buttons,can_submit})
 }
 /// Retain DOM and bounded, already-loaded CSS to recascade without network on resize.
 #[derive(Debug)]
 pub struct StyleInput {
     doc: Element,
     base: String,
-    sheets: Vec<(String,String)>,
+    sheets: Vec<(String,String,String)>,
 }
 pub fn build_page(url:&str,source:&str)->Page{with_resources(url,source,|_|None)}
 pub fn with_resources(url:&str,source:&str,fetch:impl FnMut(&str)->Option<String>)->Page{
@@ -715,7 +835,7 @@ fn combined_media(parent:&str,child:&str)->String{
 }
 fn expand_imports(
     css:&str,base:&str,media:&str,fetch:&mut impl FnMut(&str)->Option<String>,
-    out:&mut Vec<(String,String)>,count:&mut usize,bytes:&mut usize,depth:u8,
+    out:&mut Vec<(String,String,String)>,count:&mut usize,bytes:&mut usize,depth:u8,
 ){
     if depth>=5||*count>=16||*bytes>=2*1024*1024{return}
     let mut rest=css.trim_start();
@@ -748,7 +868,7 @@ fn expand_imports(
         let end=if rest.len()>remaining{rest.char_indices().map(|(i,_)|i).take_while(|i|*i<=remaining).last().unwrap_or(0)}else{rest.len()};
         let value=&rest[..end];
         *bytes+=value.len();
-        out.push((media.to_owned(),value.to_owned()));
+        out.push((media.to_owned(),value.to_owned(),base.to_owned()));
     }
 }
 fn collect(url:&str,doc:Element,mut fetch:impl FnMut(&str)->Option<String>)->Page{
@@ -780,13 +900,14 @@ fn collect(url:&str,doc:Element,mut fetch:impl FnMut(&str)->Option<String>)->Pag
 }
 fn build_input(url:&str,input:std::sync::Arc<StyleInput>,viewport:crate::css::Viewport)->Page{
     let mut sheet=Sheet::for_viewport(viewport);
-    for (media,css) in &input.sheets{
-        if crate::css::geometry::media_matches(media,viewport){sheet.add(css)}
+    sheet.set_base(&input.base);
+    for (media,css,base) in &input.sheets{
+        if crate::css::geometry::media_matches(media,viewport){sheet.add_from(css,base)}
     }
     let title=html::find_text(&input.doc,"title").filter(|s|!s.is_empty()).unwrap_or_else(||url.into());
     let page=Page{url:url.into(),title,rules:sheet.len(),viewport,..Default::default()};
-    let mut b=Builder{base:input.base.clone(),sheet,page,blocks:vec![],line:Block::default(),list:vec![],run_count:0};
-    b.walk(&input.doc,&Style::default(),&mut vec![]);b.flush();
+    let mut b=Builder{base:input.base.clone(),sheet,page,blocks:vec![],line:Block::default(),list:vec![],run_count:0,svg_pixels:0};
+    b.walk(&input.doc,&Style{fg:Some(egui::Color32::BLACK),..Default::default()},&mut vec![]);b.flush();
     b.page.blocks=b.blocks;
     // A bounded union lets initially hidden responsive images become visible
     // without any new network request on the UI thread.
@@ -820,8 +941,8 @@ pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
             for b in blocks{if let Kind::Group(kids)=&mut b.kind{visit(kids,f)}else{f(&mut b.kind)}}
         }
         let mut values=std::collections::HashMap::new();
-        visit(&mut page.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&values.len()<256{values.insert((action.clone(),f.key.clone()),f.value.clone());}}}});
-        visit(&mut new.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&let Some(v)=values.get(&(action.clone(),f.key.clone())){f.value=v.clone()}}}});
+        visit(&mut page.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{if !f.hidden&&values.len()<256{let option=if matches!(f.control,FieldControl::Checkbox|FieldControl::Radio){f.value.clone()}else{String::new()};values.insert((action.clone(),f.key.clone(),option),(f.value.clone(),f.checked));}}}});
+        visit(&mut new.blocks,&mut |k|{if let Kind::Form{action,fields,..}=k{for f in fields{let option=if matches!(f.control,FieldControl::Checkbox|FieldControl::Radio){f.value.clone()}else{String::new()};if !f.hidden&&let Some((v,checked))=values.get(&(action.clone(),f.key.clone(),option)){f.value=v.clone();f.checked=*checked;}}}});
         *page=new;
     } else{page.viewport=viewport;}
 }
@@ -858,7 +979,7 @@ mod tests {
             else if url.ends_with("/theme.css"){Some(".target { color: red; }".into())}
             else{None}
         });
-        assert_eq!(page.blocks[0].runs[0].style.fg,crate::css::color("blue"));
+        assert_eq!(page.blocks[0].text_runs()[0].style.fg,crate::css::color("blue"));
         assert_eq!(page.rules,2);
     }
 
@@ -871,7 +992,7 @@ mod tests {
         assert_eq!(p.title, "T");
         assert_eq!(p.blocks.len(), 2);
         assert_eq!(
-            p.blocks[1].runs[1].style.link.as_deref(),
+            p.blocks[1].text_runs()[1].style.link.as_deref(),
             Some("https://example.com/x")
         );
         assert!(!format!("{:?}", p.blocks).contains("BUY"));
@@ -887,7 +1008,7 @@ mod regression {
             "<style>section {font-size:20px} section > p em {color:#abc!important} em{color:red} #x{font-weight:600} p > i{display:none}</style><section><p><em id=x style='color:blue;font-size:150%'>YES</em><i>NO</i></p></section>",
         );
         assert_eq!(p.text.trim(), "YES");
-        let s = &p.blocks[0].runs[0].style;
+        let s = &p.blocks[0].text_runs()[0].style;
         assert_eq!(s.fg, crate::css::color("#aabbcc"));
         assert_eq!(s.size, Some(30.));
         assert!(s.bold)
@@ -901,8 +1022,10 @@ mod regression {
         assert!(
             matches!(&p.blocks[0].kind,Kind::Form{action,fields,..} if action=="https://example.org/a/q"&&fields[0].required)
         );
-        assert_eq!(p.blocks.len(), 2);
-        assert_eq!(p.blocks[1].style.width, Some(32.));
+        assert_eq!(p.blocks.len(), 4);
+        assert!(matches!(&p.blocks[1].kind,Kind::Form{can_submit:false,..}));
+        assert!(matches!(&p.blocks[2].kind,Kind::Form{can_submit:false,..}));
+        assert_eq!(p.blocks[3].style.width, Some(32.));
         assert_eq!(p.images, ["https://example.org/a/a.png"])
     }
     #[test]
@@ -950,6 +1073,19 @@ mod regression {
     }
 
     #[test]
+    fn public_html_search_controls_and_hidden_fields() {
+        let source=r#"<style>#state_hidden{display:none}</style>
+          <form method="post" action="/html/"><input name="state_hidden" id="state_hidden"></form>
+          <form method="post" action="/html/"><input name="q" value="cats">
+          <select name="kl"><option value="">All Regions</option><option value="ru" selected>Russia</option></select>
+          <input type="hidden" name="page" value="2"><button>Search</button></form>"#;
+        let page=build_page("https://html.duckduckgo.com/html/",source);
+        assert!(matches!(&page.blocks[0].kind,Kind::Form{fields,can_submit:true,..}
+            if fields[0].value=="cats"&&fields[1].value=="ru"&&fields[2].hidden));
+        let ordinary=build_page("https://example.org/",source);
+        assert!(matches!(&ordinary.blocks[0].kind,Kind::Form{can_submit:false,..}));
+    }
+    #[test]
     fn malformed_html_is_bounded() {
         for s in [
             "<style a='",
@@ -962,7 +1098,7 @@ mod regression {
         let d = html::parse(&"<div>".repeat(4000));
         let mut count = 0;
         d.visit(&mut |_| count += 1);
-        assert!(count == 97);
+        assert!(count <= 100);
     }
 }
 

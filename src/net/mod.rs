@@ -1,5 +1,6 @@
 //! One connection pool. Redirects are followed explicitly so every hop is checked.
 pub mod cache;
+pub mod cookies;
 use crate::adblock;
 use encoding_rs::{Encoding, UTF_8};
 use std::sync::Arc;
@@ -48,6 +49,45 @@ pub fn resolve_resource(base: &str, link: &str) -> Option<String> {
     }
     allowed(resource.as_str()).ok().map(Into::into)
 }
+/// Decode bounded inline raster images without exposing data URLs to navigation or JS fetch.
+pub fn inline_image(url: &str) -> Option<Vec<u8>> {
+    let (metadata, encoded)=url.strip_prefix("data:")?.split_once(',')?;
+    if encoded.len()>256*1024{return None}
+    let metadata=metadata.to_ascii_lowercase();
+    let mut parts=metadata.split(';');let mime=parts.next()?;
+    if !matches!(mime,"image/png"|"image/jpeg"|"image/jpg"|"image/gif"|"image/webp"|"image/svg+xml"){return None}
+    if !parts.any(|part|part=="base64"){
+        if mime!="image/svg+xml"{return None}
+        let mut output=Vec::with_capacity(encoded.len());let mut bytes=encoded.bytes();
+        while let Some(byte)=bytes.next(){
+            if byte==b'%'{
+                let high=(bytes.next()? as char).to_digit(16)?;
+                let low=(bytes.next()? as char).to_digit(16)?;
+                output.push((high*16+low) as u8);
+            }else{output.push(byte);}
+        }
+        return Some(output)
+    }
+    let mut output=Vec::with_capacity(encoded.len()*3/4);
+    let mut bits=0u32;let mut count=0u8;let mut padding=false;
+    for byte in encoded.bytes(){
+        if byte.is_ascii_whitespace(){continue}
+        if byte==b'=' {padding=true;continue}
+        if padding{return None}
+        let value=match byte {
+            b'A'..=b'Z'=>byte-b'A',b'a'..=b'z'=>byte-b'a'+26,b'0'..=b'9'=>byte-b'0'+52,
+            b'+'=>62,b'/'=>63,_=>return None,
+        };
+        bits=(bits<<6)|u32::from(value);count+=6;
+        if count>=8 {count-=8;output.push((bits>>count) as u8);}
+    }
+    (count!=6&&!output.is_empty()).then_some(output)
+}
+pub fn resolve_image(base:&str,raw:&str)->Option<String>{
+    let raw=raw.trim();
+    if raw.starts_with("data:") {return inline_image(raw).map(|_|raw.to_owned())}
+    resolve_resource(base,raw)
+}
 fn pool(local: bool) -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     static LOCAL: OnceLock<ureq::Agent> = OnceLock::new();
@@ -81,7 +121,7 @@ fn pool(local: bool) -> &'static ureq::Agent {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(14)))
-            .user_agent("MeowBrowser/0.11.0")
+            .user_agent("MeowBrowser/0.12.0")
             .build()
             .into()
     })
@@ -123,13 +163,24 @@ fn fetch_inner(
     if let Some(value) = &mut referer {
         value.set_fragment(None);
     }
+    let navigation = site.is_none() && referer.is_none();
     for _ in 0..=6 {
         if site.as_ref().is_some_and(|o| o.origin() != url.origin()) {
             return Err("Внешний источник ресурса".into());
         }
         let mut request = url.clone();
         request.set_fragment(None);
-        if let Some((bytes, mime)) = cache::lookup(request.as_str(), refresh) {
+        let document = site.as_ref().or(referer.as_ref());
+        let same_origin = document.is_none_or(|doc| doc.origin() == request.origin());
+        let cookie = if navigation {
+            cookies::header_for_url(&request)
+        } else {
+            document.and_then(|doc| cookies::header_for_subresource(&request, doc))
+        };
+        let store_cookies = navigation || same_origin;
+        if cookie.is_none()
+            && let Some((bytes, mime)) = cache::lookup(request.as_str(), refresh)
+        {
             if bytes.len() as u64 > limit {
                 return Err("Ресурс превышает лимит".into());
             }
@@ -144,14 +195,17 @@ fn fetch_inner(
         }
         let start = std::time::Instant::now();
         let local = matches!(request.host(), Some(url::Host::Domain("localhost")))
-            | matches!(request.host(),Some(url::Host::Ipv4(a)) if a.is_loopback())
-            | matches!(request.host(),Some(url::Host::Ipv6(a)) if a.is_loopback());
+            | matches!(request.host(), Some(url::Host::Ipv4(a)) if a.is_loopback())
+            | matches!(request.host(), Some(url::Host::Ipv6(a)) if a.is_loopback());
         let mut req = pool(local)
             .get(request.as_str())
             .header("Accept", "*/*")
             .header("Accept-Language", "en-US,en;q=0.9,uk;q=0.8,ru;q=0.7");
         if let Some(value) = &referer {
             req = req.header("Referer", value.as_str());
+        }
+        if let Some(value) = &cookie {
+            req = req.header("Cookie", value.as_str());
         }
         let req = if refresh {
             req.header("Cache-Control", "no-cache")
@@ -160,6 +214,9 @@ fn fetch_inner(
         };
         let mut r = req.call().map_err(|e| format!("Сеть: {e}"))?;
         if r.status().is_redirection() {
+            if store_cookies {
+                cookies::store_from_headers(&url, r.headers());
+            }
             let location = r
                 .headers()
                 .get("location")
@@ -193,6 +250,10 @@ fn fetch_inner(
                     .map_err(|error| format!("Invalid Content-Security-Policy header: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let has_set_cookie = r.headers().contains_key("set-cookie");
+        if store_cookies {
+            cookies::store_from_headers(&url, r.headers());
+        }
         let bytes = r
             .body_mut()
             .with_config()
@@ -200,7 +261,7 @@ fn fetch_inner(
             .read_to_vec()
             .map_err(|e| format!("Ответ: {e}"))?;
         let bytes: Arc<[u8]> = bytes.into();
-        if r.status() == 200 {
+        if r.status() == 200 && cookie.is_none() && !has_set_cookie {
             cache::store(request.as_str(), &bytes, &mime, r.headers(), start)
         }
         return Ok(Response {
@@ -245,6 +306,37 @@ impl Response {
         encoding.decode(&self.bytes).0.into_owned()
     }
 }
+/// Rasterize passive SVG only; no external file or network resources are resolved.
+pub fn svg_picture(bytes:&[u8],max_dimension:u32)->Result<egui::ColorImage,String>{
+    use resvg::{usvg,tiny_skia};
+    if bytes.len()>512*1024 || bytes.windows(9).any(|v|v.eq_ignore_ascii_case(b"<!DOCTYPE")){
+        return Err("SVG resource limit".into())
+    }
+    let options=usvg::Options{max_depth:48,..Default::default()};
+    let resolvers=usvg::Resolvers{image_href:usvg::ImageHrefResolver{
+        resolve_data:Box::new(|_,_,_,_|None),resolve_string:Box::new(|_,_,_|None)
+    },..Default::default()};
+    let tree=usvg::Tree::from_data(bytes,&options,&resolvers).map_err(|e|e.to_string())?;
+    let size=tree.size();
+    let scale=(max_dimension as f32/size.width().max(size.height())).min(1.);
+    let width=(size.width()*scale).ceil().max(1.) as u32;
+    let height=(size.height()*scale).ceil().max(1.) as u32;
+    let mut pixmap=tiny_skia::Pixmap::new(width,height).ok_or("SVG pixel allocation failed")?;
+    resvg::render(&tree,tiny_skia::Transform::from_scale(scale,scale),&mut pixmap.as_mut());
+    Ok(egui::ColorImage::from_rgba_premultiplied([width as usize,height as usize],pixmap.data()))
+}
+pub fn picture_resource(bytes:&[u8],mime:&str)->Result<egui::ColorImage,String>{
+    if mime.split(';').next().is_some_and(|v|v.trim().eq_ignore_ascii_case("image/svg+xml")){
+        return svg_picture(bytes,1024);
+    }
+    if let Ok(text)=std::str::from_utf8(bytes){
+        let text=text.trim_start_matches('\u{feff}').trim_start();
+        if text.starts_with("<svg")||text.starts_with("<?xml")&&text.contains("<svg"){
+            return svg_picture(bytes,1024);
+        }
+    }
+    picture(bytes)
+}
 pub fn picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -266,6 +358,12 @@ pub fn picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
         bmp.as_raw(),
     ))
 }
+#[cfg(test)]
+pub(crate) fn cookies_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

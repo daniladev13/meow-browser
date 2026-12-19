@@ -50,8 +50,16 @@ impl Element {
     }
 }
 
+pub fn document_base(doc:&Element,url:&str)->String {
+    let mut base=None;
+    doc.visit_active(&mut |el|{
+        if base.is_none()&&el.tag=="base"{base=el.attr("href").and_then(|href|crate::net::resolve(url,href))}
+    });
+    base.unwrap_or_else(||url.to_owned())
+}
+
 const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "param",
     "wbr",
 ];
 const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"];
@@ -215,9 +223,7 @@ pub fn parse(src: &str) -> Element {
         }
         flush_text!();
         tags += 1;
-        if tags > 50_000 || stack.len() >= 96 {
-            break;
-        }
+        if tags > 50_000 { break; }
         let (tag, attrs, self_closing, next) = read_tag(&chars, i + 1);
         i = next.min(chars.len());
 
@@ -289,6 +295,11 @@ pub fn parse(src: &str) -> Element {
                 .map(|p| end + p + 1)
                 .unwrap_or(chars.len());
         } else {
+            if stack.len()>=96 {
+                // Keep reading the rest of a malformed/deep document instead of
+                // dropping every following sibling after the nesting budget.
+                continue;
+            }
             if matches!(tag.as_str(),"pre"|"listing") && chars.get(i)==Some(&'\n') { i+=1; }
             stack.push(el);
         }
@@ -430,4 +441,13 @@ mod tests {
         let d = parse("<ul><li>a<li>b</ul>");
         let mut count=0;d.visit(&mut |e|{if e.tag=="ul"{count=e.children.len()}});assert_eq!(count,2);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn deeply_nested_markup_keeps_following_content() {
+    let source=format!("{}deep{}<p id='tail'>TAIL</p>","<div>".repeat(110),"</div>".repeat(110));
+    let doc=parse(&source);
+    let mut found=false;doc.visit(&mut |el|found|=el.attr("id")==Some("tail"));
+    assert!(found);
 }

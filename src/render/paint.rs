@@ -106,7 +106,7 @@ fn positioned_rect(containing: egui::Rect, style: &Style) -> egui::Rect {
     let content_width = (outer_width - horizontal_extra).max(1.);
     let outer_height = m.fixed_height
         .map(|height| height + vertical_extra)
-        .unwrap_or_else(|| if bottom.is_some() { 120. } else { containing.height().max(1.) });
+        .unwrap_or_else(|| match (top,bottom) { (Some(t),Some(b))=>(containing.height()-t-b).max(1.), (_,Some(_))=>120., _=>containing.height().max(1.) });
     let x = left.map_or_else(
         || right.map_or(containing.left(), |v| containing.right() - v - outer_width),
         |v| containing.left() + v,
@@ -119,6 +119,107 @@ fn positioned_rect(containing: egui::Rect, style: &Style) -> egui::Rect {
         egui::pos2(x, y),
         egui::vec2(content_width + horizontal_extra, outer_height.max(1.)),
     )
+}
+
+fn layer_color(stops:&[(f32,Color32)],offset:f32)->Color32{
+    let first=stops[0];if offset<=first.0{return first.1}
+    for pair in stops.windows(2){
+        let (a,b)=(pair[0],pair[1]);
+        if offset<=b.0{
+            let t=((offset-a.0)/(b.0-a.0).max(f32::EPSILON)).clamp(0.,1.);
+            let mut channels=[0;4];for i in 0..4{channels[i]=(f32::from(a.1.to_array()[i])*(1.-t)+f32::from(b.1.to_array()[i])*t).round() as u8}
+            return Color32::from_rgba_premultiplied(channels[0],channels[1],channels[2],channels[3]);
+        }
+    }
+    stops.last().unwrap().1
+}
+fn background_shapes(rect:egui::Rect,layers:&[crate::css::background::Layer],textures:&HashMap<String,TextureHandle>,viewport:egui::Rect)->Vec<egui::Shape>{
+    use crate::css::background::{Image,Size};
+    use egui::{Mesh,Pos2,Rect,Vec2,epaint::{Vertex,WHITE_UV}};
+    let mut shapes=Vec::new();if rect.width()<=0.||rect.height()<=0.{return shapes}
+    for layer in layers.iter().rev(){
+        let area=if layer.fixed{viewport}else{rect};
+        if area.width()<=0.||area.height()<=0.{continue}
+        if let Image::Url(url)=&layer.image{
+            let Some(texture)=textures.get(url)else{continue};
+            let intrinsic=texture.resolution_vec2();
+            if intrinsic.x<=0.||intrinsic.y<=0.{continue}
+            let size=match layer.size{
+                Size::Auto=>intrinsic,
+                Size::Cover|Size::Contain=>{
+                    let x=area.width()/intrinsic.x;let y=area.height()/intrinsic.y;
+                    intrinsic*if layer.size==Size::Cover{x.max(y)}else{x.min(y)}
+                }
+                Size::Dimensions(w,h)=>{
+                    let w=w.map(|v|v.resolve(area.width()));let h=h.map(|v|v.resolve(area.height()));
+                    Vec2::new(w.or_else(||h.map(|h|h*intrinsic.x/intrinsic.y)).unwrap_or(intrinsic.x),
+                        h.unwrap_or_else(||w.map(|w|w*intrinsic.y/intrinsic.x).unwrap_or(intrinsic.y)))
+                }
+            };
+            if size.x<1.||size.y<1.||!size.x.is_finite()||!size.y.is_finite(){continue}
+            let mut origin=area.min+Vec2::new(layer.position[0].resolve(area.width()-size.x),layer.position[1].resolve(area.height()-size.y));
+            if layer.repeat[0]{origin.x=rect.left()-(rect.left()-origin.x).rem_euclid(size.x)}
+            if layer.repeat[1]{origin.y=rect.top()-(rect.top()-origin.y).rem_euclid(size.y)}
+            let mut mesh=Mesh::with_texture(texture.id());let mut y=origin.y;let mut count=0;
+            while y<rect.bottom()&&count<128{
+                let mut x=origin.x;
+                while x<rect.right()&&count<128{
+                    let tile=Rect::from_min_size(Pos2::new(x,y),size);let visible=tile.intersect(rect);
+                    if visible.is_positive(){
+                        let uv=Rect::from_min_max(Pos2::new((visible.left()-x)/size.x,(visible.top()-y)/size.y),
+                            Pos2::new((visible.right()-x)/size.x,(visible.bottom()-y)/size.y));
+                        mesh.add_rect_with_uv(visible,uv,Color32::WHITE);count+=1;
+                    }
+                    if !layer.repeat[0]{break} x+=size.x;
+                }
+                if !layer.repeat[1]||!layer.repeat[0]&&origin.x>=rect.right(){break}
+                y+=size.y;
+            }
+            if !mesh.indices.is_empty(){shapes.push(egui::Shape::mesh(mesh));}
+        }else{
+            let mut mesh=Mesh::default();
+            let steps=16u32;
+            for row in 0..=steps{
+                for col in 0..=steps{
+                    let pos=Pos2::new(rect.left()+rect.width()*col as f32/steps as f32,rect.top()+rect.height()*row as f32/steps as f32);
+                    let (offset,stops)=match &layer.image{
+                        Image::Linear{angle,stops}=>{
+                            let angle=angle.to_radians();let direction=Vec2::new(angle.sin(),-angle.cos());
+                            let extent=(direction.x.abs()*area.width()+direction.y.abs()*area.height()).max(1.);
+                            (0.5+(pos-area.center()).dot(direction)/extent,stops)
+                        }
+                        Image::Radial{center,stops}=>{
+                            let middle=Pos2::new(area.left()+center[0]*area.width(),area.top()+center[1]*area.height());
+                            let rx=(middle.x-area.left()).abs().max((area.right()-middle.x).abs()).max(1.);
+                            let ry=(middle.y-area.top()).abs().max((area.bottom()-middle.y).abs()).max(1.);
+                            (((pos.x-middle.x)/rx).hypot((pos.y-middle.y)/ry)/std::f32::consts::SQRT_2,stops)
+                        }
+                        _=>unreachable!(),
+                    };
+                    mesh.vertices.push(Vertex{pos,uv:WHITE_UV,color:layer_color(stops,offset)});
+                    if row<steps&&col<steps{
+                        let index=row*(steps+1)+col;let bottom=index+steps+1;
+                        mesh.indices.extend([index,index+1,bottom,bottom,index+1,bottom+1]);
+                    }
+                }
+            }
+            shapes.push(egui::Shape::mesh(mesh));
+        }
+    }
+    shapes
+}
+fn rich_run(run:&Run)->RichText{
+    let style=&run.style;
+    let size=style.size.unwrap_or(16.);
+    let mut text=RichText::new(&run.text).size(size).line_height(style.line_height.map(|v|v.resolve(size).max(1.)));
+    if style.bold{text=text.strong()}
+    if style.italic{text=text.italics()}
+    if style.mono{text=text.monospace()}
+    if style.underline{text=text.underline()}
+    if style.strike{text=text.strikethrough()}
+    if let Some(color)=style.fg{text=text.color(color)}
+    if let Some(color)=style.bg{text=text.background_color(color)}
+    text
 }
 
 pub struct View<'a> {
@@ -139,7 +240,11 @@ impl View<'_> {
         if let Some(background) = page.canvas_bg {
             ui.painter().rect_filled(ui.clip_rect(), 0., background);
         }
-        ui.spacing_mut().item_spacing.y = 5.;
+        if !page.canvas_background.is_empty(){
+            let rect=ui.clip_rect();
+            for shape in background_shapes(rect,&page.canvas_background,self.textures,ui.ctx().viewport_rect()){ui.painter().add(shape);}
+        }
+        ui.spacing_mut().item_spacing.y = 0.;
         self.draw(ui, &mut page.blocks)
     }
     fn draw(&mut self, ui: &mut egui::Ui, blocks: &mut [Block]) {
@@ -152,6 +257,8 @@ impl View<'_> {
         });
         for i in order {
             let b = &mut blocks[i];
+            let old_clip=ui.clip_rect();
+            let old_opacity=ui.opacity();
             if self.target.is_some() && self.target == b.anchor {
                 ui.scroll_to_cursor(Some(egui::Align::Min));
                 self.target = None
@@ -160,6 +267,7 @@ impl View<'_> {
             let position = b.style.position;
             let mut draw = |ui: &mut egui::Ui| ui.push_id(i, |ui| {
                 let s = &b.style;
+                if let Some(opacity)=s.opacity {ui.multiply_opacity(opacity);}
                 match &mut b.kind {
                     Kind::Button {
                         id,
@@ -191,22 +299,32 @@ impl View<'_> {
                         let m=crate::css::geometry::box_metrics(s,ui.available_width());
                         let [top,right,bottom,left]=m.padding;
                         let [bt,br,bb,bl]=m.border;
-                        let pad=egui::Margin{top:(top+bt) as i8,right:(right+br) as i8,bottom:(bottom+bb) as i8,left:(left+bl) as i8};
                         ui.add_space(m.margin[0]);
                         ui.horizontal(|ui|{
                             ui.spacing_mut().item_spacing.x=0.;
                             ui.add_space(m.margin[3]);
+                            let mut background_slot=None;
                             let response=ui.vertical(|ui| {egui::Frame::new()
                                 .fill(s.bg.unwrap_or(Color32::TRANSPARENT))
-                                .inner_margin(pad).corner_radius(s.radius).show(ui,|ui|{
+                                .corner_radius(s.radius).show(ui,|ui|{
+                                    if !s.backgrounds.is_empty(){let painter=ui.painter().clone();let slot=painter.add(egui::Shape::Noop);background_slot=Some((painter,slot));}
+                                    let spacing=ui.spacing().item_spacing;
+                                    ui.spacing_mut().item_spacing=egui::Vec2::ZERO;
+                                    ui.add_space(top+bt);
+                                    ui.horizontal(|ui|{
+                                    ui.add_space(left+bl);
                                     let width=m.content_width.min(ui.available_width()).max(1.);
+                                    ui.allocate_ui_with_layout(egui::vec2(width,m.min_height),egui::Layout::top_down(egui::Align::Min),|ui|{
+                                    ui.spacing_mut().item_spacing=spacing;
                                     ui.set_width(width);
                                     ui.set_min_height(m.min_height);
                                     let mut draw_children=|ui:&mut egui::Ui| {
                                         if s.display==DisplayMode::Flex && s.flex_direction==FlexDirection::Column {
-                                            for kid in kids.iter_mut() {
-                                                self.draw(ui,std::slice::from_mut(kid));
-                                                ui.add_space(s.gap);
+                                            let count=kids.len();
+                                            for (index,kid) in kids.iter_mut().enumerate() {
+                                                let align=match s.align_items {1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
+                                                ui.allocate_ui_with_layout(egui::vec2(width,0.),egui::Layout::top_down(align),|cell| self.draw(cell,std::slice::from_mut(kid)));
+                                                if index+1<count{ui.add_space(s.gap);}
                                             }
                                         } else if s.display==DisplayMode::Flex {
                                             let rows=flex_rows(kids,width,s.gap,s.flex_wrap);
@@ -256,19 +374,33 @@ impl View<'_> {
                                         } else {self.draw(ui,kids)}
                                     };
                                     match s.overflow {
-                                        Overflow::Scroll|Overflow::Auto=> {
-                                            let max_height=m.fixed_height.unwrap_or(ui.available_height()).max(1.);
+                                        Overflow::Scroll|Overflow::Auto if m.fixed_height.is_some()||s.box_model.max_height.is_some()=> {
+                                            let max_height=m.fixed_height.or_else(||s.box_model.max_height.filter(|v|v.fraction==0.).map(|v|v.px)).unwrap_or(ui.available_height()).max(1.);
+                                            let old=ui.clip_rect();
                                             egui::ScrollArea::vertical().max_height(max_height).show(ui,|ui|draw_children(ui));
+                                            ui.set_clip_rect(old);
                                         }
                                         Overflow::Hidden if m.fixed_height.is_some()=>{
-                                            let area=ui.available_rect_before_wrap();
-                                            let clip=egui::Rect::from_min_size(area.min,egui::vec2(width,m.fixed_height.unwrap_or_default()));
-                                            ui.set_clip_rect(ui.clip_rect().intersect(clip));
-                                            draw_children(ui);
+                                            let height=m.fixed_height.unwrap_or_default();
+                                            let (rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());
+                                            let old=ui.clip_rect();
+                                            let mut clipped=ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                                            clipped.set_clip_rect(old.intersect(rect));
+                                            draw_children(&mut clipped);
+                                            clipped.set_clip_rect(old);
+                                            ui.set_clip_rect(old);
                                         }
                                         _=>draw_children(ui)
                                     }
+                                    });
+                                    ui.add_space(right+br);
+                                    });
+                                    ui.add_space(bottom+bb);
                                 })});
+                            if let Some((painter,slot))=background_slot{
+                                let shapes=background_shapes(response.inner.response.rect,&s.backgrounds,self.textures,ui.ctx().viewport_rect());
+                                painter.set(slot,egui::Shape::Vec(shapes));
+                            }
                             draw_border(ui,response.inner.response.rect,s);
                             ui.add_space(m.margin[1]);
                         });
@@ -283,10 +415,12 @@ impl View<'_> {
                             if let Some(max)=b.max_width{width=width.min(max.resolve(available))}
                             if let Some(min)=b.min_width{width=width.max(min.resolve(available))}
                             let width=width.min(available).max(1.);
-                            let size = orig * (width / orig.x.max(1.));
-                            let response = ui
-                                .add(egui::Image::new((tex.id(), size)).sense(egui::Sense::click()))
-                                .on_hover_text(&*alt);
+                            let mut size = orig * (width / orig.x.max(1.));
+                            if let Some(height)=s.box_model.height.filter(|v|v.fraction==0.){size.y=height.px.max(1.);}
+                            let align=match s.align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
+                            let response=ui.allocate_ui_with_layout(egui::vec2(available,size.y),egui::Layout::top_down(align),|ui|{
+                                ui.add(egui::Image::new((tex.id(),size)).sense(egui::Sense::click())).on_hover_text(&*alt)
+                            }).inner;
                             if response.clicked() {
                                 self.clicked = Some(s.link.as_deref().unwrap_or(src).to_string())
                             }
@@ -307,8 +441,16 @@ impl View<'_> {
                         if let Some(max)=s.box_model.max_width{width=width.min(max.resolve(available));}
                         if let Some(min)=s.box_model.min_width{width=width.max(min.resolve(available));}
                         width=width.min(available).max(1.);
-                        let height=width*(svg.height/svg.width.max(1.));
-                        let (rect,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());
+                        let height=s.box_model.height.filter(|v|v.fraction==0.).map(|v|v.px).unwrap_or(width*(svg.height/svg.width.max(1.))).max(1.);
+                        ui.add_space(s.box_model.margin[0].map(|v|v.resolve(available)).unwrap_or(s.margin));
+                        let alignment=if s.box_model.auto_margin[1]&&s.box_model.auto_margin[3]||s.align==1{egui::Align::Center}else if s.box_model.auto_margin[3]||s.align==2{egui::Align::Max}else{egui::Align::Min};
+                        let rect=ui.allocate_ui_with_layout(egui::vec2(available,height),egui::Layout::top_down(alignment),|ui|ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover()).0).inner;
+                        ui.add_space(s.box_model.margin[2].map(|v|v.resolve(available)).unwrap_or(s.margin));
+                        if let Some(raster)=&svg.raster{
+                            let texture=svg.texture.get_or_insert_with(||ui.ctx().load_texture("inline-svg",egui::ImageData::Color(raster.clone()),egui::TextureOptions::LINEAR));
+                            ui.painter().image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                            return;
+                        }
                         let [vx,vy,vw,vh]=svg.view_box;
                         let scale=(rect.width()/vw).min(rect.height()/vh);
                         let map=|x:f32,y:f32|egui::pos2(rect.left()+(x-vx)*rect.width()/vw,rect.top()+(y-vy)*rect.height()/vh);
@@ -342,45 +484,68 @@ impl View<'_> {
                             }
                         }
                     }
-                    Kind::Form {
-                        action,
-                        fields,
-                        submit,
-                    } => {
-                        let mut enter = false;
-                        ui.horizontal_wrapped(|ui| {
-                            for f in fields.iter_mut().filter(|f| !f.hidden) {
-                                if f.hint != f.key {
-                                    ui.label(&f.hint);
-                                }
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut f.value)
-                                        .hint_text(&f.hint)
-                                        .char_limit(4096)
-                                        .desired_width(240.),
-                                );
-                                enter |=
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    Kind::Form { action,fields,buttons,can_submit } => {
+                        let mut submit=None;let mut enter=false;let mut selected_radio=None;
+                        let align=match s.align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
+                        let available=ui.available_width();
+                        ui.allocate_ui_with_layout(egui::vec2(available,0.),egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true).with_main_align(align),|ui|{
+                            for (index,f) in fields.iter_mut().enumerate().filter(|(_,f)|!f.hidden){
+                                ui.push_id(index,|ui|{
+                                    match &f.control {
+                                        FieldControl::Select(options)=>{
+                                            let label=options.iter().find(|(value,_)|*value==f.value).map(|(_,label)|label.as_str()).unwrap_or("");
+                                            egui::ComboBox::from_id_salt("select").selected_text(label).show_ui(ui,|ui|{
+                                                for (value,label) in options {ui.selectable_value(&mut f.value,value.clone(),label);}
+                                            });
+                                        }
+                                        FieldControl::Checkbox=>{ui.checkbox(&mut f.checked,&f.hint);}
+                                        FieldControl::Radio=>{if ui.radio(f.checked,&f.hint).clicked(){selected_radio=Some(index);}}
+                                        FieldControl::Text|FieldControl::Password=>{
+                                            let response=ui.add(egui::TextEdit::singleline(&mut f.value)
+                                                .password(matches!(f.control,FieldControl::Password))
+                                                .hint_text(&f.hint).char_limit(4096).desired_width(f.width.min(available*0.85)));
+                                            let stroke=if response.has_focus(){egui::Stroke::new(1.,Color32::from_rgb(82,154,239))}else{egui::Stroke::new(1.,Color32::from_rgb(180,184,190))};
+                                            ui.painter().rect_stroke(response.rect,3.,stroke,egui::StrokeKind::Inside);
+                                            enter|=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
+                                        }
+                                    };
+                                });
                             }
-                            let ok = fields.iter().all(|v| !v.required || !v.value.is_empty());
-                            if (ui
-                                .add_enabled(ok, egui::Button::new(&*submit))
-                                .on_hover_text(&*action)
-                                .clicked()
-                                || enter)
-                                && ok
-                                && let Ok(mut u) = url::Url::parse(action)
-                            {
-                                u.set_query(None);
-                                for f in fields {
-                                    u.query_pairs_mut().append_pair(&f.key, &f.value);
-                                }
-                                self.clicked = Some(u.into())
+                            if let Some(index)=selected_radio {
+                                let key=fields[index].key.clone();
+                                for (i,f) in fields.iter_mut().enumerate(){if f.key==key&&matches!(f.control,FieldControl::Radio){f.checked=i==index;}}
                             }
+                            let valid=*can_submit&&fields.iter().all(|f|!f.required||match f.control{
+                                FieldControl::Checkbox=>f.checked,
+                                FieldControl::Radio=>fields.iter().any(|v|v.key==f.key&&v.checked),
+                                _=>!f.value.is_empty(),
+                            });
+                            for (index,button) in buttons.iter().enumerate(){
+                                if ui.add_enabled(valid,egui::Button::new(&button.label)).clicked(){submit=Some(index);}
+                            }
+                            if enter&&valid&&!buttons.is_empty(){submit=Some(0);}
                         });
+                        if let Some(index)=submit&&let Ok(mut target)=url::Url::parse(action){
+                            target.set_query(None);
+                            for f in fields.iter().filter(|f|!f.key.is_empty()&&(!matches!(f.control,FieldControl::Checkbox|FieldControl::Radio)||f.checked)){
+                                target.query_pairs_mut().append_pair(&f.key,&f.value);
+                            }
+                            let button=&buttons[index];
+                            if !button.key.is_empty(){target.query_pairs_mut().append_pair(&button.key,&button.value);}
+                            self.clicked=Some(target.into());
+                        }
                     }
                     Kind::Text => {
                         let align = b.runs.first().map_or(0, |r| r.style.align);
+                        if self.query.is_empty()&&b.runs.iter().all(|run|run.style.link.is_none()&&run.style.opacity.is_none()) {
+                            let align=match align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
+                            let mut job=egui::text::LayoutJob::default();job.halign=align;
+                            for run in &b.runs{rich_run(run).append_to(&mut job,ui.style(),egui::FontSelection::Default,egui::Align::Center);}
+                            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(),0.),egui::Layout::top_down(align),|ui|{
+                                ui.add(egui::Label::new(job).halign(align).wrap());
+                            });
+                            return;
+                        }
                         let layout = egui::Layout::left_to_right(egui::Align::Center)
                             .with_main_wrap(true)
                             .with_main_align(match align {
@@ -395,29 +560,7 @@ impl View<'_> {
                                 ui.spacing_mut().item_spacing.x = 0.;
                                 for run in &b.runs {
                                     let st = &run.style;
-                                    let mut txt =
-                                        RichText::new(&run.text).size(st.size.unwrap_or(16.));
-                                    if st.bold {
-                                        txt = txt.strong()
-                                    }
-                                    if st.italic {
-                                        txt = txt.italics()
-                                    }
-                                    if st.mono {
-                                        txt = txt.monospace()
-                                    }
-                                    if st.underline {
-                                        txt = txt.underline()
-                                    }
-                                    if st.strike {
-                                        txt = txt.strikethrough()
-                                    }
-                                    if let Some(fg) = st.fg {
-                                        txt = txt.color(fg)
-                                    }
-                                    if let Some(bg) = st.bg {
-                                        txt = txt.background_color(bg)
-                                    }
+                                    let mut txt=rich_run(run);
                                     let hit = !self.query.is_empty()
                                         && run.text.to_lowercase().contains(self.query);
                                     let focused = hit && self.matches == self.selected;
@@ -430,6 +573,8 @@ impl View<'_> {
                                                 Color32::from_rgb(255, 241, 139)
                                             })
                                     }
+                                    let parent_opacity=ui.opacity();
+                                    if let Some(opacity)=st.opacity {if b.style.opacity.is_none(){ui.multiply_opacity(opacity);}}
                                     let r = if let Some(url) = &st.link {
                                         let r = ui
                                             .add(egui::Link::new(txt))
@@ -441,6 +586,7 @@ impl View<'_> {
                                     } else {
                                         ui.add(egui::Label::new(txt).wrap())
                                     };
+                                    ui.set_opacity(parent_opacity);
                                     if focused && self.seek {
                                         r.scroll_to_me(Some(egui::Align::Center));
                                         self.seek = false
@@ -469,6 +615,8 @@ impl View<'_> {
             } else {
                 draw(ui);
             }
+            ui.set_clip_rect(old_clip);
+            ui.set_opacity(old_opacity);
         }
     }
 }

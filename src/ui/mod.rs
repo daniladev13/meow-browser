@@ -17,11 +17,14 @@ use std::{
 const HOME: &str = "meow://newtab";
 const GUIDE: &str = "meow://engine";
 const DEMO: &str = include_str!("../../fixtures/showcase.html");
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Navigation {
     Visit,
+    Replace,
     Reload,
     Traverse(usize),
+    PushState,
+    ReplaceState,
 }
 #[derive(Default)]
 struct Tab {
@@ -94,22 +97,26 @@ impl Tab {
             self.start_js(ctx);
         }
     }
-    fn poll_js(&mut self) -> bool {
+    fn poll_js(&mut self) -> (bool, Option<javascript::NavigationCommand>) {
         match self.js.as_mut().and_then(|s| s.poll()) {
             Some(Ok(mut frame)) => {
-                frame.page.source = self.page.source.take();
-                frame.page.url = self.page.url.clone();
-                self.page = frame.page;
+                let navigation=frame.navigation.take();
+                let failed=frame.logs.iter().any(|message|message.starts_with("JavaScript:"));
+                if !(failed&&frame.page.blocks.is_empty()&&!self.page.blocks.is_empty()) {
+                    frame.page.source = self.page.source.take();
+                    frame.page.url = self.page.url.clone();
+                    self.page = frame.page;
+                }
                 self.logs = frame.logs;
                 self.selected = 0;
-                true
+                (true,navigation)
             }
             Some(Err(error)) => {
                 self.js = None;
                 self.js_error = Some(error);
-                true
+                (true,None)
             }
-            None => false
+            None => (false,None)
         }
     }
     fn script_panel(&mut self, ui: &mut egui::Ui, ctx: &Context) {
@@ -237,7 +244,7 @@ impl Tab {
                 self.error = Some(err);
                 self.loading = false;
             }
-            Output::Ready(page, elapsed) => {
+            Output::Ready(page, elapsed)|Output::Preview(page, elapsed) => {
                 if self.address == self.history[self.pos] {
                     self.address = page.url.clone()
                 }
@@ -350,14 +357,27 @@ impl App {
         self.sync_js_visibility();
     }
     fn navigate(&mut self, url: String, mode: Navigation, ctx: &Context) {
-        let tab = &mut self.tabs[self.active];
+        self.navigate_tab(self.active,url,mode,ctx)
+    }
+    fn navigate_tab(&mut self,index:usize,url:String,mode:Navigation,ctx:&Context) {
+        let tab = &mut self.tabs[index];
         let refresh = mode == Navigation::Reload;
         match mode {
             Navigation::Visit => tab.push(url.clone()),
+            Navigation::Replace => {
+                tab.history[tab.pos]=url.clone();
+                tab.offsets[tab.pos]=None;
+            }
             Navigation::Traverse(i) => tab.pos = i,
-            Navigation::Reload => {}
+            Navigation::Reload | Navigation::PushState | Navigation::ReplaceState => {}
         }
         tab.address = url.clone();
+        if matches!(mode,Navigation::PushState|Navigation::ReplaceState) {
+            if mode==Navigation::PushState { tab.push(url.clone()); }
+            else { tab.history[tab.pos]=url.clone(); }
+            tab.page.url=url;
+            return;
+        }
         tab.restore = if mode == Navigation::Visit {
             None
         } else {
@@ -448,8 +468,20 @@ impl App {
     }
     fn poll(&mut self, ctx: &Context) {
         self.sync_js_visibility();
-        for tab in &mut self.tabs {
-            tab.poll_js();
+        let mut navigations=Vec::new();
+        for (index,tab) in self.tabs.iter_mut().enumerate() {
+            let (_,navigation)=tab.poll_js();
+            if let Some(navigation)=navigation { navigations.push((index,navigation)); }
+        }
+        for (index,navigation) in navigations {
+            let mode=match navigation.kind {
+                javascript::NavigationKind::Visit=>Navigation::Visit,
+                javascript::NavigationKind::Replace=>Navigation::Replace,
+                javascript::NavigationKind::Reload=>Navigation::Reload,
+                javascript::NavigationKind::PushState=>Navigation::PushState,
+                javascript::NavigationKind::ReplaceState=>Navigation::ReplaceState,
+            };
+            self.navigate_tab(index,navigation.url,mode,ctx);
         }
         while let Ok(Message(id, msg)) = self.pool.rx.try_recv() {
             let active = self.tabs[self.active].job == id;
@@ -915,6 +947,32 @@ mod navigation_tests {
         app.navigate(GUIDE.into(), Navigation::Traverse(1), &ctx);
         app.navigate(GUIDE.into(), Navigation::Reload, &ctx);
         assert_ne!(app.serial, id);
+    }
+    #[test]
+    fn history_api_changes_url_without_reloading_document() {
+        let ctx = Context::default();
+        let mut app = App::start(&ctx);
+        app.navigate(GUIDE.into(), Navigation::Visit, &ctx);
+        let job = app.serial;
+        let history_len=app.tabs[0].history.len();
+        app.navigate(
+            "meow://engine?page=two".into(),
+            Navigation::PushState,
+            &ctx,
+        );
+        assert_eq!(app.serial, job);
+        assert_eq!(app.tabs[0].history.len(), history_len+1);
+        assert_eq!(app.tabs[0].address, "meow://engine?page=two");
+        assert_eq!(app.tabs[0].page.url, "meow://engine?page=two");
+
+        app.navigate(
+            "meow://engine?page=three".into(),
+            Navigation::ReplaceState,
+            &ctx,
+        );
+        assert_eq!(app.serial, job);
+        assert_eq!(app.tabs[0].history.len(), history_len+1);
+        assert_eq!(app.tabs[0].history[2], "meow://engine?page=three");
     }
     #[test]
     fn rendered_scroll_restores_on_back() {

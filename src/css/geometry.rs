@@ -22,6 +22,21 @@ pub fn length(raw:&str,font:f32,root:f32,vp:Viewport)->Option<Length>{
         }
         return None
     }
+    for (name, clamp) in [("min(",false),("max(",false),("clamp(",true)] {
+        if let Some(inner)=raw.strip_prefix(name).and_then(|s|s.strip_suffix(')')) {
+            let parts=super::split_top(inner,',');
+            if parts.len()>12 || (clamp && parts.len()!=3) { return None; }
+            let terms:Vec<_>=parts.iter().map(|part|length(part,font,root,vp)).collect::<Option<_>>()?;
+            let first=*terms.first()?;
+            // Linear expressions with an equal percentage coefficient can be
+            // compared before the containing block is known.
+            if terms.iter().any(|v|v.fraction!=first.fraction) { return None; }
+            let px=if clamp { terms[1].px.min(terms[2].px).max(terms[0].px) }
+                else if name=="min(" { terms.iter().map(|v|v.px).fold(first.px,f32::min) }
+                else { terms.iter().map(|v|v.px).fold(first.px,f32::max) };
+            return Some(Length{px,fraction:first.fraction});
+        }
+    }
     length_atom(raw,font,root,vp)
 }
 fn length_atom(raw:&str,font:f32,root:f32,vp:Viewport)->Option<Length>{
@@ -50,10 +65,8 @@ pub fn box_metrics(style:&super::Style,available:f32)->BoxMetrics {
     let mut padding=[0.;4];let mut margin=[0.;4];
     let border=style.border_width.map(|v|v.clamp(0.,32.));
     for i in 0..4 {
-        // egui frame padding has signed-byte storage. Cap here to match paint.
-        padding[i]=b.padding[i].map(|v|v.resolve(available)).unwrap_or(style.padding)
-            .clamp(0.,(120.-border[i]).max(0.)).round();
-        margin[i]=if b.auto_margin[i]{0.}else{b.margin[i].map(|v|v.resolve(available)).unwrap_or(style.margin).clamp(0.,4096.)};
+        padding[i]=b.padding[i].map(|v|v.resolve(available)).unwrap_or(style.padding).clamp(0.,4096.);
+        margin[i]=if b.auto_margin[i]{0.}else{b.margin[i].map(|v|v.resolve(available)).unwrap_or(style.margin).clamp(-4096.,4096.)};
     }
     let pad=padding[1]+padding[3];
     let border_x=border[1]+border[3];
@@ -101,6 +114,10 @@ fn media_feature(part:&str,vp:Viewport)->Option<bool>{
     let inner=part.strip_prefix('(')?.strip_suffix(')')?.trim();
     if let Some((key,val))=inner.split_once(':'){
         let key=key.trim();let val=val.trim();
+        if key=="prefers-color-scheme"{return match val{"light"=>Some(true),"dark"=>Some(false),_=>None}}
+        if key=="prefers-reduced-motion"{return match val{"no-preference"=>Some(true),"reduce"=>Some(false),_=>None}}
+        if key=="hover"{return match val{"hover"=>Some(true),"none"=>Some(false),_=>None}}
+        if key=="pointer"{return match val{"fine"=>Some(true),"coarse"|"none"=>Some(false),_=>None}}
         if key=="orientation"{return match val{"landscape"=>Some(vp.width>vp.height),"portrait"=>Some(vp.height>=vp.width),_=>None}}
         let (op,axis)=if let Some(axis)=key.strip_prefix("min-"){(">=",axis)}else if let Some(axis)=key.strip_prefix("max-"){("<=",axis)}else{("=",key)};
         return compare(axis,op,val,vp)
@@ -121,4 +138,22 @@ fn compare(axis:&str,op:&str,value:&str,vp:Viewport)->Option<bool>{
     let value=length(value,16.,16.,vp)?;
     if value.fraction!=0.{return None}
     Some(match op{">="=>actual>=value.px,"<="=>actual<=value.px,">"=>actual>value.px,"<"=>actual<value.px,"="=>(actual-value.px).abs()<0.01,_=>false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn modern_lengths_and_page_padding() {
+        let viewport=Viewport::new(1280.,800.);
+        assert_eq!(length("clamp(20px, 25vh, 240px)",16.,16.,viewport).unwrap().px,200.);
+        let mut style=super::super::Style::default();
+        style.box_model.padding[0]=length("25vh",16.,16.,viewport);
+        style.box_model.margin[0]=length("-2.75em",16.,16.,viewport);
+        let result=box_metrics(&style,1280.);
+        assert_eq!(result.padding[0],200.);
+        assert_eq!(result.margin[0],-44.);
+        assert!(media_matches("(prefers-color-scheme: light)",viewport));
+        assert!(!media_matches("(prefers-color-scheme: dark)",viewport));
+    }
 }

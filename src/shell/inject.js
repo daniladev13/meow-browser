@@ -45,6 +45,8 @@
  // ---- watchdog: Rust пересоздаст WebView, если страница перестанет отвечать ----
  if(isTop){const beat=()=>post({cmd:'pong'});beat();setInterval(beat,1500)}
  if(location.protocol==='meow:'||location.hostname==='meow.localhost')return;
+ // Close chrome popups when the active website is clicked outside their bounds.
+ addEventListener('pointerdown',()=>post({cmd:'ui-dismiss'}),true);
  // ---- приблизительная скорость загрузки для полосы прогресса ----
  const perf=()=>{
   const nav=performance.getEntriesByType('navigation')[0]||{};

@@ -14,6 +14,7 @@ use std::{
 };
 pub enum Output {
     Ready(Page, u128),
+    Preview(Page, u128),
     Failed(String),
     Image(String, ColorImage),
     Done(usize, usize),
@@ -80,7 +81,7 @@ impl Job {
         }
         let mut hits = usize::from(res.cached);
         if res.mime.starts_with("image/") {
-            match net::picture(&res.bytes) {
+            match net::picture_resource(&res.bytes,&res.mime) {
                 Ok(pic) => {
                     let mut page = Page {
                         title: res.url.clone(),
@@ -155,9 +156,11 @@ impl Job {
             }
         });
         if let Some(mut js) = source {
+            if crate::javascript::remote(&res.url)&&!page.blocks.is_empty(){send(Output::Preview(page.clone(),start.elapsed().as_millis()));}
             let (has_inline, inline_allowed) =
                 crate::javascript::inline_script_policy(&html, &res.csp);
             let document = crate::html::parse(&html);
+            let resource_base=crate::html::document_base(&document,&res.url);
             let mut script_urls: Vec<(String, crate::html::Element)> = Vec::new();
             let mut has_external_script = false;
             document.visit_active(&mut |element| {
@@ -167,7 +170,7 @@ impl Job {
                 let Some(raw) = element.attr("src") else { return; };
                 has_external_script = true;
                 if element.attr("integrity").is_some() { return; }
-                let Some(url) = net::resolve_resource(&res.url, raw) else { return; };
+                let Some(url) = net::resolve_resource(&resource_base, raw) else { return; };
                 if crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &url, element)
                     && !script_urls.iter().any(|(existing, _)| existing == &url)
                 {
@@ -224,14 +227,23 @@ impl Job {
                 skipped += 1;
                 continue;
             }
+            if let Some(bytes)=net::inline_image(&url) {
+                match net::picture_resource(&bytes,"") {
+                    Ok(img) if img.pixels().len()<=12_000_000-pixels=>{
+                        pixels+=img.pixels().len();send(Output::Image(url,img));
+                    }
+                    _=>skipped+=1,
+                }
+                continue;
+            }
             match net::fetch_resource(&url, &res.url, 6 * 1024 * 1024, self.refresh) {
                 Ok(resource) => {
                     hits += usize::from(resource.cached);
-                    if !["png", "jpeg", "jpg", "webp", "gif"].iter().any(|format| resource.mime.contains(format)) {
+                    if !["png", "jpeg", "jpg", "webp", "gif", "svg"].iter().any(|format| resource.mime.contains(format)) {
                         skipped += 1;
                         continue;
                     }
-                    match net::picture(&resource.bytes) {
+                    match net::picture_resource(&resource.bytes,&resource.mime) {
                         Ok(img) if img.pixels().len() <= 12_000_000 - pixels => {
                             pixels += img.pixels().len();
                             send(Output::Image(url, img));
@@ -370,7 +382,7 @@ mod tests {
         assert_eq!(page.url, format!("{origin}/doc"));
         assert_eq!(page.text.trim(), "Привіт");
         assert_eq!(
-            page.blocks[0].runs[0].style.fg,
+            page.blocks[0].text_runs()[0].style.fg,
             crate::css::color("#314159")
         );
         assert_eq!(page.images.len(), 1);

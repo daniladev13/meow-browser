@@ -3,6 +3,7 @@ use crate::html::{Element, Node};
 use egui::Color32;
 use std::collections::HashMap;
 pub mod geometry;
+pub mod background;
 pub use geometry::{BoxModel,Length,Viewport,length};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,7 +45,11 @@ pub enum GridTrack {
 pub struct Style {
     pub fg: Option<Color32>,
     pub bg: Option<Color32>,
+    pub backgrounds: Vec<background::Layer>,
     pub size: Option<f32>,
+    pub parent_size: Option<f32>,
+    pub line_height: Option<Length>,
+    pub opacity: Option<f32>,
     pub bold: bool,
     pub italic: bool,
     pub mono: bool,
@@ -84,7 +89,10 @@ impl Style {
     pub fn child(&self) -> Self {
         Self {
             box_model: BoxModel::default(),
+            parent_size: Some(self.size.unwrap_or(16.)),
             bg: None,
+            backgrounds: Vec::new(),
+            opacity: None,
             columns: 0,
             gap: 0.,
             display: DisplayMode::Flow,
@@ -131,6 +139,7 @@ pub struct Sheet {
     rules: Vec<Rule>,
     viewport: Viewport,
     checks: usize,
+    document_base: String,
     // Each rule has exactly one key from its rightmost compound selector.
     index: HashMap<String, Vec<usize>>,
 }
@@ -155,7 +164,7 @@ fn declarations(s: &str) -> Vec<(String, String, bool)> {
     split_top(s, ';').into_iter().take(160).filter_map(|pair| {
         let (k, v) = pair.split_once(':')?;
         let k = k.trim();
-        if k.is_empty() || k.len() > 80 || v.len() > 512 { return None; }
+        if k.is_empty() || k.len() > 80 || v.len() > if k.starts_with("background")||k.starts_with("--"){64*1024}else{512} { return None; }
         let mut v = v.trim().to_owned();
         let imp = v.to_ascii_lowercase().ends_with("!important");
         if imp { v.truncate(v.len()-10); }
@@ -347,7 +356,7 @@ fn supports_matches(query: &str) -> bool {
 }
 
 fn resolve_vars(value:&str,vars:&HashMap<String,String>,depth:u8)->Option<String>{
-    if depth>=8||value.len()>4096{return None}
+    if depth>=8||value.len()>64*1024{return None}
     let Some(start)=value.find("var(") else{return Some(value.to_owned())};
     let tail=&value[start+4..];let mut level=0;
     let end=tail.char_indices().find_map(|(i,c)|match c{'('=>{level+=1;None},')' if level==0=>Some(i),')'=>{level-=1;None},_=>None})?;
@@ -406,7 +415,9 @@ impl Sheet {
     pub fn len(&self) -> usize {
         self.rules.len()
     }
-    pub fn add(&mut self, src: &str) {
+    pub fn set_base(&mut self,base:&str){self.document_base=base.to_owned();}
+    pub fn add(&mut self,src:&str){let base=self.document_base.clone();self.add_from(src,&base)}
+    pub fn add_from(&mut self, src: &str, base:&str) {
         let mut clean = String::new();
         let mut rest = src;
         while let Some((before, after)) = rest.split_once("/*") {
@@ -414,9 +425,9 @@ impl Sheet {
             rest = after.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
         }
         clean.push_str(rest);
-        self.add_inner(&clean,0);
+        self.add_inner(&clean,0,base);
     }
-    fn add_inner(&mut self,clean:&str,level:u8){
+    fn add_inner(&mut self,clean:&str,level:u8,base:&str){
         if level>=8||self.rules.len()>=2048{return}
         let mut quote=None;let mut escaped=false;
         let mut cursor = 0;
@@ -443,27 +454,28 @@ impl Sheet {
                         cursor = i + 1;
                         let at_rule=header.to_ascii_lowercase();
                         if let Some(query)=at_rule.strip_prefix("@media") {
-                            if geometry::media_matches(query,self.viewport){self.add_inner(&clean[begin..i],level+1)}
+                            if geometry::media_matches(query,self.viewport){self.add_inner(&clean[begin..i],level+1,base)}
                             continue;
                         }
                         if let Some(query)=at_rule.strip_prefix("@supports") {
-                            if supports_matches(query){self.add_inner(&clean[begin..i],level+1)}
+                            if supports_matches(query){self.add_inner(&clean[begin..i],level+1,base)}
                             continue;
                         }
                         if let Some(query)=at_rule.strip_prefix("@container") {
                             // Container geometry is not part of the current layout tree;
                             // viewport width is the least surprising bounded approximation.
                             if let Some(start)=query.find('(') {
-                                if geometry::media_matches(&query[start..],self.viewport){self.add_inner(&clean[begin..i],level+1)}
+                                if geometry::media_matches(&query[start..],self.viewport){self.add_inner(&clean[begin..i],level+1,base)}
                             }
                             continue;
                         }
                         if at_rule.starts_with("@layer") {
-                            self.add_inner(&clean[begin..i],level+1);
+                            self.add_inner(&clean[begin..i],level+1,base);
                             continue;
                         }
                         if header.starts_with('@') {continue;}
-                        let props = declarations(&clean[begin..i]);
+                        let mut props = declarations(&clean[begin..i]);
+                        for (key,value,_) in &mut props{if key.starts_with("background")||key.starts_with("--"){*value=background::absolute_urls(value,base);}}
                         if props.is_empty() {
                             continue;
                         }
@@ -536,7 +548,9 @@ impl Sheet {
             }
         }
         if let Some(v) = el.attr("style") {
-            insert(&declarations(v), true, (0, 0, 0))
+            let mut props=declarations(v);
+            for (key,value,_) in &mut props{if key.starts_with("background")||key.starts_with("--"){*value=background::absolute_urls(value,&self.document_base);}}
+            insert(&props, true, (0, 0, 0))
         }
         if best.keys().any(|k|k.starts_with("--")){
             let mut vars=(*s.vars).clone();
@@ -544,15 +558,15 @@ impl Sheet {
             s.vars=std::sync::Arc::new(vars);
         }
         let resolved:HashMap<_,_>=best.iter().filter(|(k,_)|!k.starts_with("--")).filter_map(|(k,(_,v))|
-            resolve_vars(v,&s.vars,0).map(|v|(k.clone(),v.trim().to_ascii_lowercase()))).collect();
+            resolve_vars(v,&s.vars,0).map(|v|(k.clone(),if matches!(k.as_str(),"background"|"background-image"){v.trim().to_owned()}else{v.trim().to_ascii_lowercase()}))).collect();
         let get = |k: &str| resolved.get(k).map(String::as_str);
-        let old=s.size.unwrap_or(16.);
+        let old=s.parent_size.or(s.size).unwrap_or(16.);
         let root=s.root_size.unwrap_or(16.);
         let font_short = get("font").and_then(font_shorthand);
         let font_wins = |property: &str| best.get("font").is_some_and(|(font_score, _)| {
             best.get(property).is_none_or(|(long_score, _)| font_score >= long_score)
         });
-        if let Some((size, style, weight, family)) = &font_short {
+        if let Some((size, style, weight, family, _)) = &font_short {
             if font_wins("font-size") {
                 if let Some(v)=length(size,old,root,self.viewport) {
                     let val=v.resolve(old);if val>=0.{s.size=Some(val.clamp(1.,192.));}
@@ -575,13 +589,25 @@ impl Sheet {
         let font=s.size.unwrap_or(16.);
         let root=s.root_size.unwrap_or(16.);
         let parse=|v:&str|length(v,font,root,self.viewport);
+        let line_height = if font_wins("line-height") {
+            font_short.as_ref().and_then(|(_,_,_,_,height)|height.as_deref()).or(Some("normal"))
+        } else { get("line-height") };
+        if let Some(value)=line_height {
+            s.line_height=if value=="normal" { None }
+            else if let Ok(multiplier)=value.parse::<f32>() {
+                multiplier.is_finite().then(||Length{px:0.,fraction:multiplier.clamp(0.5,8.)})
+            } else { parse(value) };
+        }
+        if let Some(value)=get("opacity").and_then(number) { s.opacity=Some(value.clamp(0.,1.)); }
+
         if let Some(c) = get("color").and_then(color) {
             s.fg = Some(c)
         }
-        s.bg = get("background-color")
-            .or_else(|| get("background"))
-            .and_then(color)
-            .or(s.bg);
+        let background_property=|key:&str|best.get(key).is_some_and(|(score,_)|best.get("background").is_none_or(|(shorthand,_)|score>=shorthand)).then(||get(key)).flatten();
+        let current=s.fg.unwrap_or(Color32::BLACK);
+        let description=background::parse(get("background"),background_property("background-image"),background_property("background-size"),background_property("background-position"),background_property("background-repeat"),background_property("background-attachment"),current,font,root,self.viewport);
+        s.bg=background_property("background-color").and_then(|value|if value=="currentcolor"{Some(current)}else{color(value)}).or(description.color).or(s.bg);
+        s.backgrounds=description.layers;
         match get("display") {
             Some("none") => s.hidden = true,
             Some("flex" | "inline-flex") => { s.display = DisplayMode::Flex; s.block = Some(true); }
@@ -617,7 +643,7 @@ impl Sheet {
                 _ => 0,
             }
         }
-        s.gap = get("gap").and_then(parse).map(|v|v.resolve(font).clamp(0.,96.))
+        s.gap = get("gap").or_else(||get("row-gap")).or_else(||get("column-gap")).and_then(|v|v.split_ascii_whitespace().next().and_then(parse)).map(|v|v.resolve(font).clamp(0.,96.))
             .unwrap_or(if matches!(s.display,DisplayMode::Flex|DisplayMode::Grid){0.}else{8.});
         if let Some(v)=get("flex-direction") {
             s.flex_direction=if v.starts_with("column"){FlexDirection::Column}else{FlexDirection::Row};
@@ -634,6 +660,9 @@ impl Sheet {
             if v=="center" { s.align_items=1; }
         }
         let flex_shorthand=get("flex").and_then(|v| {
+            if v=="none" {return Some((0.,0.,None))}
+            if v=="auto" {return Some((1.,1.,None))}
+            if v=="initial" {return Some((0.,1.,None))}
             let parts=css_words(v);
             match parts.as_slice() {
                 [grow]=>Some((number(grow)?,1.,Some(geometry::Length::default()))),
@@ -683,6 +712,11 @@ impl Sheet {
         s.box_model.height=get("height").and_then(parse);
         s.box_model.min_height=get("min-height").and_then(parse);
         s.box_model.max_height=get("max-height").and_then(parse);
+        if matches!(el.tag.as_str(),"html"|"body") {
+            for value in [&mut s.box_model.height,&mut s.box_model.min_height,&mut s.box_model.max_height] {
+                if let Some(height)=value { if height.fraction!=0. { *height=Length{px:height.resolve(self.viewport.height),fraction:0.}; } }
+            }
+        }
         // Preserve fixed-width legacy metadata, but do not conflate max-width with width.
         if let Some(w)=s.box_model.width.filter(|w|w.fraction==0.){s.width=Some(w.px.clamp(1.,4096.))}
         let parse_border=|v:&str| {
@@ -750,6 +784,7 @@ impl Sheet {
             for i in 0..4 {
                 let long=format!("{property}-{}",names[i]);
                 let prefer_long=best.get(&long).is_some_and(|(score,_)|best.get(property).is_none_or(|(other,_)|score>=other));
+                if !prefer_long&&shorthand.is_empty(){continue}
                 let v=if prefer_long{get(&long).unwrap_or("")}else{expanded[i]};
                 if property=="margin"{s.box_model.auto_margin[i]=v=="auto";s.box_model.margin[i]=parse(v);}
                 else{s.box_model.padding[i]=parse(v);}
@@ -757,7 +792,7 @@ impl Sheet {
         }
     }
 }
-fn font_shorthand(value: &str) -> Option<(String, Option<String>, Option<String>, String)> {
+fn font_shorthand(value: &str) -> Option<(String, Option<String>, Option<String>, String, Option<String>)> {
     let words = css_words(value);
     let is_size = |word: &str| {
         let token = word.split('/').next().unwrap_or(word).trim();
@@ -774,9 +809,15 @@ fn font_shorthand(value: &str) -> Option<(String, Option<String>, Option<String>
         if matches!(token.as_str(), "italic"|"oblique") { style=Some(token); }
         else if token=="bold"||token=="bolder"||token=="lighter"||token.parse::<u16>().is_ok_and(|n|(100..=900).contains(&n)) { weight=Some(token); }
     }
-    let family = words[index+1..].join(" ");
+    let mut family_start=index+1;
+    let mut height=words[index].split_once('/').map(|(_,v)|v.to_owned());
+    if height.as_deref()==Some("") { height=words.get(family_start).map(|word|(*word).to_owned());family_start+=1; }
+    else if height.is_none()&&words.get(family_start)==Some(&"/") {
+        height=words.get(family_start+1).map(|word|(*word).to_owned());family_start+=2;
+    }
+    let family=words.get(family_start..)?.join(" ");
     if family.is_empty() { return None; }
-    Some((size,style,weight,family))
+    Some((size,style,weight,family,height))
 }
 
 fn css_words(s:&str)->Vec<&str>{
@@ -805,67 +846,28 @@ fn number(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 pub fn color(v: &str) -> Option<Color32> {
-    let v = v.trim();
-    // The example.com redesign uses this Color 5 function directly on the
-    // canvas background. This native renderer currently follows the light
-    // scheme; retain the light branch instead of dropping the whole value.
-    if let Some(body) = v.strip_prefix("light-dark(").and_then(|s| s.strip_suffix(')')) {
-        let choices = split_top(body, ',');
-        return choices.first().and_then(|value| color(value));
+    let v=v.trim().to_ascii_lowercase();
+    if let Some(body)=v.strip_prefix("light-dark(").and_then(|s|s.strip_suffix(')')){
+        return split_top(body,',').first().and_then(|value|color(value));
     }
-    if let Some(h) = v.strip_prefix('#') {
-        if !h.is_ascii() || !matches!(h.len(), 3 | 4 | 6 | 8) {
-            return None;
-        }
-        let step = if h.len() < 5 { 1 } else { 2 };
-        let mut channels = [255; 4];
-        for (ch, pair) in channels.iter_mut().zip(h.as_bytes().chunks(step)) {
-            *ch = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?
-                * if step == 1 { 17 } else { 1 };
-        }
-        let [r, g, b, a] = channels;
-        return Some(Color32::from_rgba_unmultiplied(r, g, b, a));
+    if let Some(body)=v.strip_prefix("color-mix(in srgb,").and_then(|s|s.strip_suffix(')')){
+        let parts=split_top(body,',');
+        if parts.len()!=2{return None}
+        let parse=|part:&str|{
+            let words=css_words(part);let color=color(words.first()?)?;
+            let weight=words.get(1).and_then(|value|value.strip_suffix('%')).and_then(|value|number(value));
+            Some((color,weight))
+        };
+        let (a,aw)=parse(parts[0])?;let(b,bw)=parse(parts[1])?;
+        let (aw,bw)=match(aw,bw){(None,None)=>(50.,50.),(Some(a),None)=>(a,100.-a),(None,Some(b))=>(100.-b,b),(Some(a),Some(b))=>(a,b)};
+        if aw<0.||bw<0.||aw+bw<=0.{return None}
+        let opacity=((aw+bw)/100.).min(1.);
+        let a=a.to_array();let b=b.to_array();let mut out=[0;4];
+        for i in 0..4{out[i]=((f32::from(a[i])*aw+f32::from(b[i])*bw)/(aw+bw)*opacity).round() as u8;}
+        return Some(Color32::from_rgba_premultiplied(out[0],out[1],out[2],out[3]));
     }
-    if let Some(body) = v
-        .strip_prefix("rgb(")
-        .or_else(|| v.strip_prefix("rgba("))
-        .and_then(|t| t.strip_suffix(')'))
-    {
-        let mut parts = body.split(',').map(number);
-        let mut byte = || parts.next().flatten().map(|n| n.clamp(0., 255.) as u8);
-        let (r, g, b) = (byte()?, byte()?, byte()?);
-        let a = parts.next().unwrap_or(Some(1.))?.clamp(0., 1.);
-        return Some(Color32::from_rgba_unmultiplied(
-            r,
-            g,
-            b,
-            (a * 255.).round() as u8,
-        ));
-    }
-    let rgb = match v {
-        "transparent" => return Some(Color32::TRANSPARENT),
-        "white" => 0xffffff,
-        "black" => 0,
-        "red" => 0xff0000,
-        "blue" => 255,
-        "green" => 0x008000,
-        "lime" => 0xff00,
-        "yellow" => 0xffff00,
-        "orange" => 0xffa500,
-        "silver" => 0xc0c0c0,
-        "gray" | "grey" => 0x808080,
-        "navy" => 128,
-        "purple" => 0x800080,
-        "teal" => 0x008080,
-        "pink" => 0xffc0cb,
-        "rebeccapurple" => 0x663399,
-        _ => return None,
-    };
-    Some(Color32::from_rgb(
-        (rgb >> 16) as u8,
-        (rgb >> 8) as u8,
-        rgb as u8,
-    ))
+    let [r,g,b,a]=csscolorparser::parse(&v).ok()?.to_rgba8();
+    Some(Color32::from_rgba_unmultiplied(r,g,b,a))
 }
 fn color_fn(v:&str)->Option<Color32>{color(v)}
 
@@ -969,7 +971,8 @@ mod modern_selector_tests {
         let last_child = Rule::new("p:last-child", &[]).unwrap();
         let first_type = Rule::new("p:first-of-type", &[]).unwrap();
         assert!(!even_child.matches(paragraphs[0], &ancestors));
-        assert!(even_child.matches(paragraphs[1], &ancestors));
+        assert!(!even_child.matches(paragraphs[1], &ancestors));
+        assert!(even_child.matches(paragraphs[2], &ancestors));
         assert!(third_type.matches(paragraphs[2], &ancestors));
         assert!(last_child.matches(paragraphs[2], &ancestors));
         assert!(first_type.matches(paragraphs[0], &ancestors));

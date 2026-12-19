@@ -44,7 +44,7 @@ use wry::WebViewExtWindows;
 use state::{Bookmark, HistoryEntry, Lang, Profile, Theme, now_millis};
 
 /// Начальная позиция WebView страницы, пока интерфейс не передал её точные границы.
-const TOOLBAR: f64 = 84.0;
+const TOOLBAR: f64 = 90.0;
 /// Дополнительная высота панели, пока открыто меню.
 /// Долгая загрузка считается зависшей только после разумного сетевого таймаута.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(35);
@@ -54,12 +54,6 @@ const PONG_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CATENGINE_FRAME: usize = 64 * 1024 * 1024;
 const INJECT: &str = include_str!("inject.js");
 const COMMON: &str = include_str!("ui/common.js");
-const PAGE_TRANSITION: &str = r#"
-(()=>{if(window.top!==window)return;const enter=()=>{if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
- document.documentElement?.animate?.([{opacity:0},{opacity:1}],{duration:190,easing:'ease-out'})};
- if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',enter,{once:true});else enter()})();
-"#;
-
 enum Ev {
     /// Сообщение от страницы: id вкладки (None — панель), URL отправителя, тело.
     Ipc(Option<u32>, String, String),
@@ -488,6 +482,64 @@ fn raise_page(view: &WebView) {
 #[cfg(not(windows))]
 fn raise_page(_view: &WebView) {}
 
+/// Keep the independently rendered website visible around chrome popups.
+#[cfg(windows)]
+fn clip_page_overlays(
+    view: &WebView,
+    bounds: (f64, f64, f64, f64),
+    overlays: &[(f64, f64, f64, f64)],
+    scale: f64,
+) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+    };
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    unsafe {
+        let hwnd = view.hwnd().0;
+        if overlays.is_empty() {
+            let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            return;
+        }
+
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let region = CreateRectRgn(0, 0, rect.right - rect.left, rect.bottom - rect.top);
+        if region.is_null() {
+            return;
+        }
+
+        let (page_x, page_y, _, _) = bounds;
+        for &(x, y, width, height) in overlays {
+            let left = ((x - page_x) * scale).floor() as i32;
+            let top = ((y - page_y) * scale).floor() as i32;
+            let right = ((x + width - page_x) * scale).ceil() as i32;
+            let bottom = ((y + height - page_y) * scale).ceil() as i32;
+            let radius = (14.0 * scale).round() as i32;
+            let cutout = CreateRoundRectRgn(left, top, right, bottom, radius, radius);
+            if !cutout.is_null() {
+                let _ = CombineRgn(region, region, cutout, RGN_DIFF);
+                let _ = DeleteObject(cutout as _);
+            }
+        }
+        // Windows owns the region after a successful SetWindowRgn.
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            let _ = DeleteObject(region as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clip_page_overlays(
+    _view: &WebView,
+    _bounds: (f64, f64, f64, f64),
+    _overlays: &[(f64, f64, f64, f64)],
+    _scale: f64,
+) {}
+
 struct App {
     host: Host,
     ctx: WebContext,
@@ -510,6 +562,7 @@ struct App {
     profile: Profile,
     /// Раскрыто меню — панель временно становится выше, чтобы popup не обрезался.
     menu_open: bool,
+    overlays: Vec<(f64, f64, f64, f64)>,
     debug: bool,
 }
 
@@ -542,6 +595,7 @@ impl App {
         raise_toolbar(&self.toolbar);
         if self.active_remote {
             if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active) {
+                clip_page_overlays(&tab.view, self.content_bounds, &self.overlays, self.host.window.scale_factor());
                 raise_page(&tab.view);
             }
         }
@@ -618,10 +672,9 @@ impl App {
         let (p_title, p_load, p_win, p_nav, p_ipc) =
             (p.clone(), p.clone(), p.clone(), p.clone(), p);
         let script = format!(
-            "{}\n{}\n{}",
+            "{}\n{}",
             prelude(&self.profile),
             INJECT.replace("__BLOCKED__", &self.blocked),
-            PAGE_TRANSITION,
         );
         let builder = WebViewBuilder::new_with_web_context(&mut self.ctx)
             .with_bounds(rect(x, y, width, height))
@@ -756,7 +809,7 @@ impl App {
         true
     }
 
-    fn sync_ui(&mut self, ui_id: u64, url: &str, live: &[u64], renderer: &str, epoch: u64) {
+    fn sync_ui(&mut self, ui_id: u64, url: &str, live: &[u64], renderer: &str, epoch: u64, history: &str) {
         if live.is_empty() || live.len() > 512 || !live.contains(&ui_id) {
             return;
         }
@@ -811,10 +864,12 @@ impl App {
             }
             if let Some(tab) = self.tab_mut(active_id) {
                 tab.url = url.to_owned();
-                tab.loading = true;
-                tab.started = Some(Instant::now());
-                tab.bytes = 0;
-                tab.duration_ms = 0;
+                if !matches!(history, "push_state" | "replace_state") {
+                    tab.loading = true;
+                    tab.started = Some(Instant::now());
+                    tab.bytes = 0;
+                    tab.duration_ms = 0;
+                }
             }
             self.engine_command(
                 serde_json::json!({
@@ -823,6 +878,7 @@ impl App {
                     "url": url,
                     "live": live,
                     "epoch": epoch,
+                    "history": history,
                 }),
                 true,
             );
@@ -1493,6 +1549,14 @@ impl App {
                 }
                 return;
             }
+            "ui-dismiss" => {
+                if from == Some(self.active) && !self.overlays.is_empty() {
+                    self.overlays.clear();
+                    self.raise_layers();
+                    self.ui_command("dismiss");
+                }
+                return;
+            }
             "loc" => {
                 if let Some(id) = from {
                     if let Some(t) = self.tab_mut(id) {
@@ -1543,6 +1607,7 @@ impl App {
                     &live,
                     msg["renderer"].as_str().unwrap_or("webview"),
                     msg["epoch"].as_u64().unwrap_or(0),
+                    msg["history"].as_str().unwrap_or(""),
                 );
             }
             return;
@@ -1564,6 +1629,25 @@ impl App {
                 serde_json::Value::String("input".into()),
             );
             self.engine_command(serde_json::Value::Object(event), false);
+            return;
+        }
+        if from.is_none() && cmd == "ui-overlay" {
+            self.overlays = msg["rects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(2)
+                .filter_map(|rect| {
+                    let x = rect["x"].as_f64()?;
+                    let y = rect["y"].as_f64()?;
+                    let width = rect["width"].as_f64()?;
+                    let height = rect["height"].as_f64()?;
+                    ([x, y, width, height].into_iter().all(|v| v.is_finite() && v.abs() <= 32768.0)
+                        && width > 0.0 && height > 0.0)
+                        .then_some((x, y, width, height))
+                })
+                .collect();
+            self.raise_layers();
             return;
         }
         if from.is_none() && cmd == "ui-bounds" {
@@ -1919,7 +2003,7 @@ window.meowStartUrl={start};
 window.meowDesktop={{
  windowsTitle:{windows_title},
  caption:()=>{{}},
- show:(id,url,live,epoch,renderer)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer}})),
+ show:(id,url,live,epoch,renderer,history)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer,history}})),
  viewport:(x,y,width,height)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-bounds",x,y,width,height}})),
  input:event=>window.ipc.postMessage(JSON.stringify({{cmd:"engine-input",event}})),
  resetEngine:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
@@ -1972,6 +2056,7 @@ window.meowDesktop={{
         blocked: util::blocklist_json(),
         profile,
         menu_open: false,
+        overlays: Vec::new(),
         debug,
     };
     app.relayout();

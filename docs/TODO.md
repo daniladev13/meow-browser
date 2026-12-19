@@ -9,6 +9,12 @@
 - [ ] Полная CSS-совместимость: intrinsic sizing, grid placement, полная flex/grid alignment, position/z-index семантика, горизонтальный overflow, SVG transform/gradients/text/use и web fonts.
 - [ ] Полная DOM/Web API-совместимость: CatEngine уже исполняет ограниченные classic scripts, MutationObserver и same-origin GET fetch/XHR; остаются модули, CORS, POST, cookies/storage semantics и многие браузерные API.
 
+- [x] DOM: Document/HTMLDocument, Node, типы HTML-элементов, DocumentFragment, коллекции, cloneNode, currentScript и события. Обычные ошибки удалённых скриптов журналируются, выполнение следующих скриптов продолжается.
+- [x] Ограниченные динамические same-origin classic scripts с проверкой CSP, MIME и сетевых бюджетов. Сохранены изоляция QuickJS, запрет SRI без проверки и ограничения трафика.
+- [x] Ранний показ HTML/CSS перед загрузкой внешних JS, восстановление глубоко вложенной разметки, правильное ограничение области overflow/scroll, относительные шрифты и line-height, CSS-отступы и локальные SVG use/transform.
+- [x] GET-формы с select, checkbox/radio, несколькими submit; общие POST-формы не отправляются. Для поиска DuckDuckGo в CatEngine используется публичный HTML-адрес, поддерживающий GET.
+- [ ] Полноценные JavaScript-приложения (React и другие), точная геометрия DOM, CSS background-image, все SVG и Google Search, когда сервер требует выполнение проверочного JavaScript.
+
 Подробности ограничений и проверки: [COMPATIBILITY-0.11.md](COMPATIBILITY-0.11.md).
 
 # Исторический план 0.10.0 → 0.11.0
