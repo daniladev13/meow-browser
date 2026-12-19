@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$releaseDirectory = Join-Path $repoRoot 'target\meow-build-13\release'
+$releaseDirectory = Join-Path $repoRoot 'target\meow-build-13-1\release'
 $iconBuilder = Join-Path $PSScriptRoot 'Build-Icon.ps1'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) {
@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 & $iconBuilder
 Push-Location $repoRoot
 try {
-    cargo build --locked --release --no-default-features --features webview --target-dir target\meow-build-13 --bin MeowBrowser --bin MeowEngine --bin MeowJsWorker
+    cargo build --locked --release --no-default-features --features webview --target-dir target\meow-build-13-1 --bin MeowBrowser --bin MeowEngine --bin MeowJsWorker
     if ($LASTEXITCODE -ne 0) {
         throw "Browser release build failed with exit code $LASTEXITCODE."
     }

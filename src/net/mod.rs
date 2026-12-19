@@ -121,7 +121,7 @@ fn pool(local: bool) -> &'static ureq::Agent {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(14)))
-            .user_agent("MeowBrowser/0.13.0")
+            .user_agent("MeowBrowser/0.13.1")
             .build()
             .into()
     })

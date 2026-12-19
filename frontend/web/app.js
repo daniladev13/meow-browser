@@ -337,7 +337,7 @@ function aboutPage(){
  const shell=el(page,'div','about-page'),mark=el(shell,'img','about-logo')
  mark.src=catSrc();mark.alt='Meow'
  el(shell,'h1','','Meow Browser')
- el(shell,'p','about-build','v'+(desktop?.version||'0.13.0'))
+ el(shell,'p','about-build','v'+(desktop?.version||'0.13.1'))
  if(desktop){
   button(shell,'Проверить обновления','reload',()=>checkForUpdates(false),'soft').disabled=!desktop.updateSupported
   const status=el(shell,'small','about-update-status',updateStatusText||(!desktop.updateSupported?'Автообновление сейчас доступно только в Windows.':''))

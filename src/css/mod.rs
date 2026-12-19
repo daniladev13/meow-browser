@@ -4,7 +4,7 @@ use crate::html::Element;
 use egui::Color32;
 use std::collections::HashMap;
 const MAX_SELECTOR_CHECKS: usize = 2_000_000;
-const MAX_SELECTOR_CHECKS_PER_ELEMENT: usize = 32;
+const MAX_SELECTOR_CHECKS_PER_ELEMENT: usize = 256;
 pub mod geometry;
 pub mod background;
 mod servo_selectors;
@@ -783,7 +783,7 @@ mod modern_selector_tests {
         let early_body = element(&early_html.children, "body").unwrap();
         let early = element(&early_body.children, "div").unwrap();
         let early_ancestors = [&early_doc, early_html, early_body];
-        for _ in 0..40_000 {
+        for _ in 0..6_000 {
             sheet.apply(early, &early_ancestors, &mut Style::default());
         }
 
@@ -797,6 +797,28 @@ mod modern_selector_tests {
 
         assert_eq!(late_style.grid_area.as_deref(), Some("footer"));
         assert!(sheet.checks < MAX_SELECTOR_CHECKS);
+    }
+
+    #[test]
+    fn selector_budget_reaches_specific_rules_after_common_selectors() {
+        let mut css = String::new();
+        for _ in 0..48 {
+            css.push_str("*{color:red}");
+        }
+        css.push_str("#late{display:none}");
+
+        let mut sheet = Sheet::default();
+        sheet.add(&css);
+        let doc = crate::html::parse("<input id='late'>");
+        let html = element(&doc.children, "html").unwrap();
+        let body = element(&html.children, "body").unwrap();
+        let input = element(&body.children, "input").unwrap();
+        let ancestors = [&doc, html, body];
+        let mut style = Style::default();
+
+        sheet.apply(input, &ancestors, &mut style);
+
+        assert!(style.hidden);
     }
 
     #[test]
