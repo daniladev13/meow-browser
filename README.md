@@ -1,4 +1,6 @@
-# MeowBrowser
+<div align="center"><img src="frontend/web/meow.png" alt="MeowBrowser cat" width="120"><h1>MeowBrowser</h1></div>
+
+[Website](https://meowbrowser.vercel.app/) · [Releases](https://github.com/daniladev13/meow-browser/releases/latest) · [Build](#build-and-run) · [Limitations](#limitations) · [Architecture](docs/ARCHITECTURE.md)
 
 MeowBrowser is a lightweight desktop browser written in Rust. The browser
 interface is the actual HTML/CSS/JavaScript application in `frontend/web/`,
