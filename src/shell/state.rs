@@ -22,6 +22,9 @@ pub enum Theme {
     #[default]
     Light,
     Dark,
+    Winter,
+    Summer,
+    Furry,
 }
 
 impl Theme {
@@ -29,6 +32,9 @@ impl Theme {
         match s {
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
+            "winter" => Some(Self::Winter),
+            "summer" => Some(Self::Summer),
+            "furry" => Some(Self::Furry),
             _ => None,
         }
     }
@@ -149,5 +155,20 @@ impl Profile {
         }
         let _ = fs::remove_file(&path);
         let _ = fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Theme;
+
+    #[test]
+    fn parses_all_appearance_themes_and_legacy_defaults() {
+        assert_eq!(Theme::parse("light"), Some(Theme::Light));
+        assert_eq!(Theme::parse("dark"), Some(Theme::Dark));
+        assert_eq!(Theme::parse("winter"), Some(Theme::Winter));
+        assert_eq!(Theme::parse("summer"), Some(Theme::Summer));
+        assert_eq!(Theme::parse("furry"), Some(Theme::Furry));
+        assert_eq!(Theme::parse("system"), None);
     }
 }

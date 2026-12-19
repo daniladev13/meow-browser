@@ -311,6 +311,10 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
             "image/png",
             include_bytes!("../../frontend/web/meow2.png").as_slice().into(),
         ),
+        "furry.png" | "assets/furry-transparent.png" => (
+            "image/png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/furry.png")).as_slice().into(),
+        ),
         "guide.html" => (
             "text/html; charset=utf-8",
             include_bytes!("../../frontend/web/guide.html").as_slice().into(),
@@ -394,8 +398,8 @@ fn shared<'a>(
 
 fn wry_theme(theme: Theme) -> wry::Theme {
     match theme {
-        Theme::Light => wry::Theme::Light,
         Theme::Dark => wry::Theme::Dark,
+        Theme::Light | Theme::Winter | Theme::Summer | Theme::Furry => wry::Theme::Light,
     }
 }
 
@@ -1754,7 +1758,7 @@ impl App {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .take(2)
+                .take(4)
                 .filter_map(|rect| {
                     let x = rect["x"].as_f64()?;
                     let y = rect["y"].as_f64()?;
@@ -2233,6 +2237,7 @@ window.meowDesktop={{
  window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),
  updateSupported:{update_supported},
  version:{version},
+ build:14,
  updateComplete:{update_complete},
  updateFailed:{update_failed},
  listen:fn=>{{window.meowEngineListener=fn}}
@@ -2255,6 +2260,7 @@ window.meowDesktop={{
     let p_ipc = proxy.clone();
     let toolbar_builder = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_bounds(rect(0.0, 0.0, w, h))
+        .with_transparent(true)
         .with_initialization_script(toolbar_init)
         .with_navigation_handler(|url| util::internal_page(&url).is_some())
         .with_ipc_handler(move |req| {
@@ -2355,8 +2361,8 @@ mod tests {
     use super::{Profile, prelude, serve};
 
     #[test]
-    fn serves_both_cat_images() {
-        for name in ["meow.png", "meow2.png"] {
+    fn serves_all_browser_images() {
+        for name in ["meow.png", "meow2.png", "furry.png", "assets/furry-transparent.png"] {
             let response = serve(name);
             assert_eq!(response.status().as_u16(), 200, "{name}");
             assert_eq!(response.headers().get("Content-Type").unwrap(), "image/png");

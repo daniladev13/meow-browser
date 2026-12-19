@@ -12,3 +12,8 @@ cargo build --locked --release --bin MeowBrowser
 ```
 
 The interface is static and has no separate Node.js build step.
+
+
+## Furry theme artwork
+
+The Furry theme looks for a transparent PNG at `assets/furry-transparent.png` first, then `frontend/furry.png`. The selected file is embedded into the browser during the Cargo build. Add/replace either file and rebuild; if neither exists, a transparent 1×1 placeholder is embedded so the project still builds.

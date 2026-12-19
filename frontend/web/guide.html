@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="style.css">
   <script>
     const params = new URLSearchParams(location.search);
-    const guideTheme = params.get('theme') === 'dark' ? 'dark' : 'light';
+    const requestedTheme = params.get('theme');
+    const guideTheme = ['normal', 'dark', 'winter', 'summer', 'furry'].includes(requestedTheme) ? requestedTheme : 'normal';
     document.documentElement.dataset.theme = guideTheme;
     window.addEventListener('meow-settings', () => { document.documentElement.dataset.theme = guideTheme; });
     document.documentElement.lang = params.get('lang') === 'ru' ? 'ru' : 'en';
@@ -68,8 +69,8 @@
     <p class="ru">Полоса заголовка высотой 46 px соединяется с панелью через активную вкладку. Адресная строка всегда видна. На внутренних страницах используются компактные списки, а на новой вкладке — центральная строка поиска и оригинальный логотип.</p>
     <iframe class="preview" id="preview" title="MeowBrowser preview" sandbox="allow-scripts allow-same-origin"></iframe>
     <h2 class="en">Accessibility</h2><h2 class="ru">Доступность</h2>
-    <p class="en">Use the keyboard to reach controls. Light, dark and system themes are available under Appearance. The interface respects reduced-motion preferences.</p>
-    <p class="ru">К элементам управления можно перейти с клавиатуры. Светлая, тёмная и системная темы доступны в разделе «Внешний вид». Интерфейс учитывает системную настройку уменьшения движения.</p>
+    <p class="en">Use the keyboard to reach controls. Normal, dark, winter, summer and furry themes are available under Appearance. The interface respects reduced-motion preferences.</p>
+    <p class="ru">К элементам управления можно перейти с клавиатуры. Обычная, тёмная, зимняя, летняя и фурри-тема доступны в разделе «Внешний вид». Интерфейс учитывает системную настройку уменьшения движения.</p>
   </main>
   <script>
     const preview = document.getElementById('preview');

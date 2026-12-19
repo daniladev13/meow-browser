@@ -2,6 +2,8 @@
 
 [Website](https://meowbrowser.vercel.app/) · [Releases](https://github.com/daniladev13/meow-browser/releases/latest) · [Build](#build-and-run) · [Limitations](#limitations) · [Architecture](docs/ARCHITECTURE.md)
 
+Current source release target: **v0.14.0 · build 14**.
+
 MeowBrowser is a lightweight desktop browser written in Rust. The browser
 interface is the actual HTML/CSS/JavaScript application in `frontend/web/`,
 embedded as a full-window UI by the `tao` + `wry` shell. Website content is
@@ -11,7 +13,7 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
 ## Features
 
 - Tabs, address bar, URL detection, search with Google, DuckDuckGo or Bing,
-  bookmarks, history, quick links, and appearance settings from `frontend/web/`.
+  bookmarks, history, quick links, and four saved appearance themes (normal, dark, winter, summer) in `frontend/web/`.
 - Custom title bar with minimize, maximize, and close controls. The window
   remains resizable by its edges.
 - Website rendering is selectable: the system WebView is the default; CatEngine

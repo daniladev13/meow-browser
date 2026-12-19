@@ -86,15 +86,8 @@ internal static class MeowBrowserSetup
 
         try
         {
-            using (Process browser = Process.GetProcessById(processId))
-            {
-                string actualPath = Path.GetFullPath(browser.MainModule.FileName);
-                if (!String.Equals(actualPath, browserPath, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("The update process does not match the running browser.");
-                if (!browser.WaitForExit(120000))
-                    throw new TimeoutException("Meow Browser did not close in time to install the update.");
-                browserStopped = true;
-            }
+            WaitForBrowserExit(processId, browserPath);
+            browserStopped = true;
             WaitForOtherInstances(browserPath, processId);
 
             staging = Path.Combine(installPath, ".meow-update-" + Guid.NewGuid().ToString("N"));
@@ -191,6 +184,56 @@ internal static class MeowBrowserSetup
         Process.Start(start);
     }
 
+    private static void WaitForBrowserExit(int processId, string browserPath)
+    {
+        Process browser;
+        try
+        {
+            browser = Process.GetProcessById(processId);
+        }
+        catch (ArgumentException)
+        {
+            // The browser exits before this helper is scheduled on some systems.
+            // A missing PID is the expected completed state, not an update failure.
+            return;
+        }
+
+        using (browser)
+        {
+            string actualPath;
+            try
+            {
+                ProcessModule module = browser.MainModule;
+                if (module == null || String.IsNullOrWhiteSpace(module.FileName))
+                {
+                    if (browser.HasExited)
+                        return;
+                    throw new InvalidOperationException("Could not verify the running browser executable.");
+                }
+                actualPath = Path.GetFullPath(module.FileName);
+            }
+            catch (InvalidOperationException)
+            {
+                // The process can terminate between GetProcessById and MainModule.
+                if (browser.HasExited)
+                    return;
+                throw;
+            }
+            catch (Win32Exception)
+            {
+                // Windows can revoke access to the process image as it exits.
+                if (browser.HasExited)
+                    return;
+                throw;
+            }
+
+            if (!String.Equals(actualPath, browserPath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The update process does not match the running browser.");
+            if (!browser.WaitForExit(120000))
+                throw new TimeoutException("Meow Browser did not close in time to install the update.");
+        }
+    }
+
     private static void WaitForOtherInstances(string browserPath, int parentProcessId)
     {
         DateTime deadline = DateTime.UtcNow.AddSeconds(120);
@@ -211,6 +254,17 @@ internal static class MeowBrowserSetup
                     catch (InvalidOperationException)
                     {
                         continue;
+                    }
+                    catch (ArgumentException)
+                    {
+                        continue;
+                    }
+                    catch (Win32Exception error)
+                    {
+                        if (process.HasExited)
+                            continue;
+                        throw new InvalidOperationException(
+                            "Could not verify another Meow Browser process before updating.", error);
                     }
                     catch (Exception error)
                     {
