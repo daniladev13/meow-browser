@@ -92,8 +92,11 @@ body{background:var(--surface);color:var(--ink);font-family:system-ui,-apple-sys
 #favorite[aria-pressed=true]{color:var(--accent)}
 #favorite[aria-pressed=true] svg path{fill:currentColor}
 #book{margin-left:1px}
-#dl{position:relative}
-#badge{position:absolute;top:3px;right:3px;width:7px;height:7px;min-width:0;border:1px solid var(--surface)}
+#dl{position:relative;border:1px solid transparent}
+#dl.active{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--surface));border-color:color-mix(in srgb,var(--accent) 18%,var(--surface))}
+#dl.active svg{animation:download-breathe 1.8s ease-in-out infinite}
+@keyframes download-breathe{50%{transform:translateY(2px)}}
+#badge{position:absolute;top:-4px;right:-4px;width:17px;height:17px;min-width:17px;border:2px solid var(--surface);border-radius:9px;background:var(--accent);color:#fff;display:grid;place-items:center;font-size:9px;font-weight:800;line-height:1}
 #status{color:var(--accent);font-size:11px}
 #menu-pop{top:39px;background:var(--surface);border-color:var(--line);box-shadow:var(--shadow);border-radius:12px}
 #menu-pop button{border-radius:8px}
@@ -130,7 +133,12 @@ function render(){
  $('favorite').disabled=!a||a.empty;
  $('reload').innerHTML=a&&a.loading?X:RELOAD;
  $('reload').title=a&&a.loading?M('stop'):M('reload');
- $('badge').style.display=st.dlActive?'block':'none';
+ const dlCount=Number(st.dlCount||0);
+ $('dl').classList.toggle('active',!!st.dlActive);
+ $('dl').setAttribute('aria-label',dlCount>0?M('downloads')+' · '+dlCount:M('downloads'));
+ $('dl').title=dlCount>0?M('downloads')+' · '+dlCount:M('downloads');
+ $('badge').textContent=dlCount>9?'9+':String(dlCount);
+ $('badge').style.display=dlCount>0?'grid':'none';
  $('progress').style.display=a&&a.loading?'block':'none';
  $('bar').style.width=(a?a.pct:0)+'%';
  const status=$('status');

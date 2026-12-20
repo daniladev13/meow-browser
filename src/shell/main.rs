@@ -1252,6 +1252,7 @@ impl App {
             "tabs": tabs,
             "active": self.active,
             "dlActive": self.downloads.iter().any(|d| d.state == 0),
+            "dlCount": self.downloads.iter().filter(|d| d.state == 0).count(),
             "maximized": self.host.window.is_maximized(),
             "note": self.note.take(),
         });
