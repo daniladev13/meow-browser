@@ -1276,7 +1276,12 @@ impl App {
             .iter()
             .map(|d| serde_json::json!({"id": d.id, "name": d.name, "url": d.url, "path": d.path.to_string_lossy(), "started_at": d.started_at, "size": d.size, "state": d.state}))
             .collect();
-        self.post_internal("downloads", "meowDownloads", serde_json::Value::Array(list));
+        self.post_internal("downloads", "meowDownloads", serde_json::Value::Array(list.clone()));
+        let js = format!(
+            "window.meowDownloads&&window.meowDownloads({})",
+            serde_json::Value::Array(list)
+        );
+        let _ = self.toolbar.evaluate_script(&js);
     }
 
     fn sync_download_profile(&mut self) {
