@@ -48,7 +48,8 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
   no real content. A tab is replaced with the recovery page only if the page's
   JavaScript also stops responding, not merely because it loads slowly.
 - Keyboard shortcuts: Ctrl+T/W/L/R/Tab, Ctrl+Shift+T (reopen tab), Ctrl+1…9
-  (switch tab), Ctrl+D (bookmark), Alt+Home, F12 / Ctrl+Shift+I (DevTools).
+  (switch tab), Ctrl+D (bookmark), Ctrl+F (find on page), Alt+Home, F12 /
+  Ctrl+Shift+I (DevTools). Web pages use Meow's custom context menu.
 
 `MeowEngine` and `MeowJsWorker` are companion processes for CatEngine.
 `MeowLegacy` is a separate, older interface and is not the default browser.

@@ -45,6 +45,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use tao::platform::windows::WindowExtWindows as TaoWindowExt;
 #[cfg(windows)]
 use wry::WebViewExtWindows;
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
 
 use state::{Bookmark, DownloadRecord, HistoryEntry, Lang, Profile, Theme, now_millis};
 
@@ -732,6 +734,10 @@ impl App {
             .with_ipc_handler(move |req| {
                 let _ = p_ipc.send_event(Ev::Ipc(Some(id), req.uri().to_string(), req.into_body()));
             });
+        #[cfg(windows)]
+        let builder = builder
+            .with_browser_accelerator_keys(false)
+            .with_default_context_menus(false);
         let builder = shared(builder, &self.proxy, false);
         match self.host.build(builder) {
             Ok(view) => {
@@ -1724,6 +1730,35 @@ impl App {
                 }
                 return;
             }
+            "page-context" => {
+                if from == Some(self.active) && self.active_remote && msg["selection"].is_string() {
+                    let (x, y, _, _) = self.content_bounds;
+                    let context = serde_json::json!({
+                        "x": msg["x"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0) + x,
+                        "y": msg["y"].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0) + y,
+                        "selection": msg["selection"].as_str().unwrap_or("").chars().take(4096).collect::<String>(),
+                        "link": msg["link"].as_str().unwrap_or("").chars().take(4096).collect::<String>(),
+                        "image": msg["image"].as_str().unwrap_or("").chars().take(4096).collect::<String>(),
+                    });
+                    if let Ok(context) = serde_json::to_string(&context) {
+                        let _ = self.toolbar.evaluate_script(&format!(
+                            "window.meowPageContext&&window.meowPageContext({context})"
+                        ));
+                    }
+                }
+                return;
+            }
+            "page-context-select-all" => {
+                if from.is_none()
+                    && self.active_remote
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.id == self.active)
+                {
+                    let _ = tab
+                        .view
+                        .evaluate_script("document.execCommand('selectAll')");
+                }
+                return;
+            }
             _ => {}
         }
         if !trusted {
@@ -1867,6 +1902,13 @@ impl App {
                     self.engine_command(serde_json::json!({"type": "reload"}), false);
                 } else {
                     self.reload_active();
+                }
+            }
+            (None, "page-context-open") => {
+                if let Some(url) = msg["url"].as_str()
+                    && matches!(util::navigation(url), Nav::Allow)
+                {
+                    self.new_tab(url, true);
                 }
             }
             (None, "stop") => self.stop_active(),
@@ -2318,7 +2360,7 @@ window.meowDesktop={{
  window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),
  updateSupported:{update_supported},
  version:{version},
- build:14,
+ build:15,
  updateComplete:{update_complete},
  updateFailed:{update_failed},
  listen:fn=>{{window.meowEngineListener=fn}}
@@ -2348,6 +2390,8 @@ window.meowDesktop={{
             let _ = p_ipc.send_event(Ev::Ipc(None, req.uri().to_string(), req.into_body()));
         })
         .with_url(util::internal("toolbar"));
+    #[cfg(windows)]
+    let toolbar_builder = toolbar_builder.with_browser_accelerator_keys(false);
     let toolbar_builder = shared(toolbar_builder, &proxy, true);
     let toolbar = host.build(toolbar_builder).expect("toolbar");
     set_native_theme(&toolbar, profile.settings.theme);

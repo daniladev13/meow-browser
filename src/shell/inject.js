@@ -20,7 +20,6 @@
    if(k==='t')v=e.shiftKey?'reopen':'newtab';
    else if(k==='w')v='closetab';else if(k==='l')v='focusaddr';
    else if(k==='f')v='find';
-   else if(k==='f')v='find';
    else if(k==='r')v='reload';else if(k==='tab')v=e.shiftKey?'prevtab':'nexttab';else if(k==='j')v='downloads';
    else if(k==='d'&&!e.shiftKey)v='bookmark';
    else if(k==='i'&&e.shiftKey)v='devtools';
@@ -37,6 +36,20 @@
    if(e.repeat&&v!=='nexttab'&&v!=='prevtab')return;
    post({cmd:'key',v});
   }
+ },true);
+ const toolbarPage=(location.protocol==='meow:'||location.hostname==='meow.localhost')&&location.pathname.replace(/\/$/,'')==='/toolbar'
+ if(isTop&&!toolbarPage)addEventListener('contextmenu',e=>{
+  if(!e.isTrusted)return;
+  const target=e.target instanceof Element?e.target:null;
+  const link=target?.closest('a[href]')?.href||'';
+  const image=target?.closest('img')?.currentSrc||'';
+  const active=document.activeElement;
+  let selection=String(window.getSelection?.()||'');
+  if(active instanceof HTMLTextAreaElement||active instanceof HTMLInputElement&&['text','search','url','tel','password'].includes(active.type)){
+   selection=active.value.slice(active.selectionStart||0,active.selectionEnd||0)
+  }
+  e.preventDefault();e.stopPropagation();
+  post({cmd:'page-context',x:e.clientX,y:e.clientY,selection:selection.slice(0,4096),link:link.slice(0,4096),image:image.slice(0,4096)});
  },true);
  // ---- SPA: адрес меняется без загрузки страницы ----
  if(isTop){

@@ -237,6 +237,12 @@ nav > button, .mini { width: 32px; height: 32px; }
 
 #menu, #restore { position: absolute; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-md); padding: 6px; box-shadow: var(--shadow); }
 #menu { width: min(276px, 95%); max-height: calc(100% - 12px); overflow: auto; z-index: 8; }
+#page-context-menu { position: absolute; z-index: 30; width: min(280px, calc(100% - 12px)); max-height: calc(100% - 12px); overflow: auto; padding: 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: var(--shadow); }
+#page-context-menu[hidden] { display: none; }
+#page-context-menu button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 9px 12px; text-align: left; }
+#page-context-menu button svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
+#page-context-menu button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#page-context-menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px 0; }
 #menu .menu-label { display: block; color: var(--muted); font-size: 12px; font-weight: 600; padding: 8px 10px 4px; }
 #menu button, .rail button, .jump, .entry, .soft, .primary, .danger { display: flex; align-items: center; gap: 10px; text-align: left; padding: 9px 12px; }
 #menu button, .rail button, .jump { width: 100%; }
