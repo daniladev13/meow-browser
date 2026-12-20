@@ -170,27 +170,6 @@ header button, #tabs { -webkit-app-region: no-drag; app-region: no-drag; }
 }
 
 nav { position: relative; z-index: 3; height: var(--toolbar-height); padding: 0 8px; gap: 2px; background: var(--bg); box-shadow: 0 1px 5px #0000000d; border-bottom: 1px solid var(--line); }
-#downloads-wrap { position: relative; display: grid; place-items: center; }
-#downloads { position: relative; width: 34px; height: 34px; color: var(--muted); border: 1px solid transparent; border-radius: 10px; }
-#downloads svg { width: 17px; height: 17px; }
-#downloads:hover { color: var(--accent); background: var(--subtle); border-color: var(--line); }
-#downloads.active { color: var(--accent); background: var(--yellow); border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
-#downloads.active svg { animation: download-bounce 1.25s var(--ease) infinite; }
-#downloads-badge { position: absolute; right: -5px; top: -5px; min-width: 18px; height: 18px; display: grid; place-items: center; padding: 0 4px; border: 2px solid var(--bg); border-radius: 999px; background: var(--accent); color: var(--accent-text); font-size: 9px; line-height: 1; }
-#downloads-pop { position: absolute; right: -4px; top: calc(100% + 8px); width: min(330px, calc(100vw - 20px)); padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: var(--shadow); z-index: 12; }
-#downloads-pop-card { display: grid; grid-template-columns: 38px minmax(0,1fr) auto; align-items: center; gap: 10px; min-height: 58px; padding: 8px; border-radius: 10px; }
-#downloads-pop-card + #downloads-pop-card { margin-top: 4px; }
-#downloads-pop-card:hover { background: var(--subtle); }
-.download-pop-icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px; background: var(--blue); color: var(--link); }
-.download-pop-icon.done { background: var(--green); color: var(--green-solid); }
-.download-pop-icon.failed { background: color-mix(in srgb, var(--error) 12%, var(--bg)); color: var(--error); }
-.download-pop-icon svg { width: 18px; height: 18px; }
-.download-pop-copy { min-width: 0; }
-.download-pop-name { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.download-pop-status { margin-top: 3px; color: var(--muted); font-size: 11px; }
-.download-pop-open { width: 30px; height: 30px; border-radius: 8px; }
-.download-pop-open svg { width: 15px; height: 15px; }
-@keyframes download-bounce { 50% { transform: translateY(2px); } }
 nav > button, .mini { width: 32px; height: 32px; }
 #omni { flex: 1; min-width: 0; position: relative; display: flex; align-items: center; height: 34px; padding: 0 4px; margin: 0 4px; border-radius: 17px; background: var(--field); border: 1px solid var(--line); }
 #omni:focus-within { border-color: var(--focus); }

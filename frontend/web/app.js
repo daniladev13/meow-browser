@@ -116,7 +116,7 @@ function read(k,f){try{return JSON.parse(localStorage.getItem('meow.'+k))??f}cat
 function save(k,v){if(preview)return;try{localStorage.setItem('meow.'+k,JSON.stringify(v))}catch{notify('Сохранение недоступно')}}
 const savedPrefs=read('prefs',{})
 if(preview){const params=new URLSearchParams(location.search),themes={normal:'Обычная',dark:'Тёмная',winter:'Зимняя',summer:'Летняя',furry:'Фурри'};savedPrefs.theme=themes[params.get('theme')]||'Обычная';savedPrefs.lang=params.get('lang')==='ru'?'ru':'en'}
-let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options,updatePhase='idle',updatePending=false,updateStatusText='',downloadsItems=[],downloadsPopTimer=0,downloadsWasActive=false
+let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options,updatePhase='idle',updatePending=false,updateStatusText=''
 if(['Светлая','Системная'].includes(prefs.theme))prefs.theme='Обычная'
 if(!['Обычная','Тёмная','Зимняя','Летняя','Фурри'].includes(prefs.theme))prefs.theme=defaults.theme
 if(!prefs.petPosition||!Number.isFinite(prefs.petPosition.x)||!Number.isFinite(prefs.petPosition.y))prefs.petPosition={...defaults.petPosition}
@@ -777,23 +777,6 @@ $('green').onclick=()=>{$('green').title=tr($('frame').classList.toggle('full')?
 $('yellow').onclick=()=>{$('frame').hidden=true;$('restore').hidden=false}
 $('restore').onclick=()=>{$('frame').hidden=false;$('restore').hidden=true}
 $('home').onclick=()=>visit(home);$('book').onclick=()=>visit('meow://bookmarks')
-function closeDownloadsPop(){const pop=$('downloads-pop');if(!pop.hidden)pop.hidden=true;$('downloads').setAttribute('aria-expanded','false')}
-function openDownloadsPop(count,name,status='active'){
- const pop=$('downloads-pop'),list=$('downloads-pop-list');list.textContent=''
- const card=el(list,'div','downloads-pop-card')
- const icon=el(card,'div','download-pop-icon'+(status==='done'?' done':status==='failed'?' failed':''))
- icon.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>'
- const copy=el(card,'div','download-pop-copy')
- el(copy,'div','download-pop-name',name||tr('Загрузки'))
- el(copy,'div','download-pop-status',status==='done'?tr('Готово'):status==='failed'?tr('Не удалось скачать'):tr('Идёт скачивание'))
- const open=el(card,'button','download-pop-open','');open.title=tr('Загрузки');open.setAttribute('aria-label',tr('Загрузки'));open.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>';open.onclick=()=>{closeDownloadsPop();visit('meow://downloads')}
- pop.hidden=false;$('downloads').setAttribute('aria-expanded','true');clearTimeout(downloadsPopTimer);downloadsPopTimer=setTimeout(closeDownloadsPop,status==='active'?5000:3000)
-}
-$('downloads').onclick=e=>{
- e.stopPropagation()
- if(!$('downloads-pop').hidden){closeDownloadsPop();visit('meow://downloads');return}
- openDownloadsPop(Math.max(1,Number(downloadsItems.length||0)),downloadsItems.at(-1)?.name||'', 'active')
-}
 $('side').onclick=()=>popup($('side'),['bookmarks','history','settings'].map(k=>[...routes[k],()=>visit('meow://'+k)]),true)
 $('more').onclick=()=>popup($('more'),[
  ['heading','Быстрые действия'],
@@ -820,7 +803,7 @@ $('fav').onclick=()=>{let url=current(),i=marks.findIndex(m=>m.url===url);if(i<0
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(current());notify('Адрес скопирован')}catch{a.focus();a.select();notify('Нажмите Ctrl+C')}}
 $('info').onclick=()=>notify(host(current())?tr('Внешняя страница ·')+' '+host(current()):tr('Локальная страница Meow'))
 $('tablist').onclick=()=>popup($('tablist'),tabs.map(x=>[title(x.entries[x.pos]),x===t?'check':'panel',()=>switchTab(x)]).concat([[],['Вернуть закрытую','reload',closed.length?reopen:null]]))
-document.onpointerdown=e=>{if(!e.target.closest('#downloads-wrap'))closeDownloadsPop();if(!menu.hidden&&menu.anchor?.contains(e.target))return;if(!e.target.closest('#menu,#matches,#box,#addr')&&!menu.anchor?.contains(e.target))hide();if((e.target===q||e.target===a)&&!menu.hidden)hide()}
+document.onpointerdown=e=>{if(!menu.hidden&&menu.anchor?.contains(e.target))return;if(!e.target.closest('#menu,#matches,#box,#addr')&&!menu.anchor?.contains(e.target))hide();if((e.target===q||e.target===a)&&!menu.hidden)hide()}
 $('tabs').addEventListener('wheel',e=>{
  const bar=e.currentTarget
  if(bar.scrollWidth>bar.clientWidth&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();bar.scrollLeft+=e.deltaY}
@@ -1073,16 +1056,6 @@ function attachSurfaceInput(){
 }
 window.meowState=state=>{
  if(state.note)notify(state.note)
- const downloadsCount=Number(state.dlCount||0)
- const downloadsButton=$('downloads'),badge=$('downloads-badge')
- downloadsButton.classList.toggle('active',downloadsCount>0)
- badge.hidden=downloadsCount<=0
- badge.textContent=downloadsCount>9?'9+':String(downloadsCount)
- downloadsButton.title=downloadsCount>0?tr('Загрузки')+' · '+downloadsCount:tr('Загрузки')
- downloadsButton.setAttribute('aria-label',downloadsButton.title)
- if(downloadsCount>0&&!downloadsWasActive){openDownloadsPop(downloadsCount,state.dlName||'', 'active')}
- else if(downloadsCount===0&&downloadsWasActive){openDownloadsPop(1,state.dlName||'', 'done')}
- downloadsWasActive=downloadsCount>0
  const byId=new Map((state.tabs||[]).filter(x=>Number.isSafeInteger(x.uiId)).map(x=>[x.uiId,x]))
  for(const tab of tabs){
   const native=byId.get(tabId(tab))

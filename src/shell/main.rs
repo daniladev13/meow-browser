@@ -326,10 +326,6 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
             "text/html; charset=utf-8",
             include_bytes!("ui/newtab.html").as_slice().into(),
         ),
-        "downloads" => (
-            "text/html; charset=utf-8",
-            include_bytes!("ui/downloads.html").as_slice().into(),
-        ),
         "history" => (
             "text/html; charset=utf-8",
             include_bytes!("ui/history.html").as_slice().into(),
@@ -980,7 +976,7 @@ impl App {
     fn go(&mut self, id: u32, text: &str) {
         let url = util::resolve(text, self.profile.settings.engine);
         if let Some(page) = util::internal_page(&url)
-            && matches!(page, "downloads" | "history" | "bookmarks" | "settings" | "engine")
+            && matches!(page, "history" | "bookmarks" | "settings" | "engine")
         {
             self.open_page(page);
             return;
@@ -1000,7 +996,7 @@ impl App {
     }
 
     fn open_page(&mut self, page: &str) {
-        if !matches!(page, "downloads" | "history" | "bookmarks" | "settings" | "engine") {
+        if !matches!(page, "history" | "bookmarks" | "settings" | "engine") {
             return;
         }
         let url = util::internal(page);
@@ -1223,7 +1219,6 @@ impl App {
                     t.title.clone()
                 } else {
                     match util::internal_page(&t.url) {
-                        Some("downloads") => "Downloads".into(),
                         Some("history") => "History".into(),
                         Some("bookmarks") => "Закладки".into(),
                         Some("settings") => "Настройки".into(),
@@ -1251,9 +1246,6 @@ impl App {
         let state = serde_json::json!({
             "tabs": tabs,
             "active": self.active,
-            "dlActive": self.downloads.iter().any(|d| d.state == 0),
-            "dlCount": self.downloads.iter().filter(|d| d.state == 0).count(),
-            "dlName": self.downloads.iter().rev().find(|d| d.state == 0).or_else(|| self.downloads.last()).map(|d| d.name.as_str()).unwrap_or(""),
             "maximized": self.host.window.is_maximized(),
             "note": self.note.take(),
         });
@@ -1902,7 +1894,6 @@ impl App {
                 }
             }
             (Some(tab), "go") => self.go(tab, msg["text"].as_str().unwrap_or("")),
-            (Some(_), "dl-list") => self.push_downloads(),
             (Some(_), "dl-open") | (Some(_), "dl-show") => {
                 if let Some(d) = self
                     .downloads
