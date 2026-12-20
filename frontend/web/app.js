@@ -236,7 +236,7 @@ function persist(){
 }
 function fresh(u=home){return {entries:[u],pos:0,draft:'',pinned:false}}
 function create(u=home,obj=fresh(u)){if(tabs.length>=512){notify('Достигнут предел вкладок');return}tabs.push(obj);if(obj.pinned)tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));t=obj;draw();if(u===home&&innerWidth>760&&window===window.top)q.focus({preventScroll:true})}
-function remove(x){let i=tabs.indexOf(x);if(i<0)return;closed.unshift(x);closed.splice(12);tabs.splice(i,1);if(!tabs.length)return create();if(x===t)t=tabs[Math.min(i,tabs.length-1)];draw()}
+function remove(x){let i=tabs.indexOf(x);if(i<0)return;closed.unshift(x);closed.splice(12);tabs.splice(i,1);if(!tabs.length){persist();if(desktop?.window)desktop.window('close');else window.close();return}if(x===t)t=tabs[Math.min(i,tabs.length-1)];draw();persist()}
 function reopen(){if(closed.length)create('',closed.shift())}
 function switchTab(x){if(x===t)return;t=x;draw()}
 function tabMenu(node,x){popup(node,[[x.pinned?'Открепить':'Закрепить','pin',()=>{x.pinned=!x.pinned;tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));renderTabs();persist()}],['Дублировать','copy',()=>create(x.entries[x.pos])],['Закрыть вкладку','x',()=>remove(x)],['Вернуть закрытую','reload',closed.length?reopen:null]],true)}
@@ -772,7 +772,7 @@ q.onclick=()=>suggest(q);a.onfocus=()=>{a.select();suggest(a,true);choice=-1;opt
 a.onblur=()=>{a.value=displayAddress(current())}
 $('search').onsubmit=e=>{e.preventDefault();const value=active===q&&choice>=0?options[choice].url:q.value;if(value.trim())visit(value)}
 $('extra').onclick=()=>popup($('extra'),Object.keys(engines).map(e=>[e,e===prefs.engine?'check':'find',()=>{prefs.engine=e;save('prefs',prefs);apply();q.focus();notify(tr('Поиск ·')+' '+e)}]),true)
-$('add').onclick=()=>create();$('red').onclick=()=>{hide();tabs.length=0;create();$('yellow').click()}
+$('add').onclick=()=>create();$('red').onclick=()=>{hide();if(desktop?.window)desktop.window('close');else window.close()}
 $('green').onclick=()=>{$('green').title=tr($('frame').classList.toggle('full')?'Восстановить размер':'Развернуть окно')}
 $('yellow').onclick=()=>{$('frame').hidden=true;$('restore').hidden=false}
 $('restore').onclick=()=>{$('frame').hidden=false;$('restore').hidden=true}

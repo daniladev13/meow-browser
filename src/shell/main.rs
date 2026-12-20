@@ -965,7 +965,7 @@ impl App {
                 .map(|t| t.id);
         }
         if self.tabs.is_empty() {
-            self.new_tab(&util::internal("newtab"), true);
+            let _ = self.proxy.send_event(Ev::Quit);
         } else if self.active == id {
             let next = self.tabs[pos.min(self.tabs.len() - 1)].id;
             self.activate(next);
