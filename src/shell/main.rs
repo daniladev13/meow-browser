@@ -1253,6 +1253,7 @@ impl App {
             "active": self.active,
             "dlActive": self.downloads.iter().any(|d| d.state == 0),
             "dlCount": self.downloads.iter().filter(|d| d.state == 0).count(),
+            "dlName": self.downloads.iter().rev().find(|d| d.state == 0).or_else(|| self.downloads.last()).map(|d| d.name.as_str()).unwrap_or(""),
             "maximized": self.host.window.is_maximized(),
             "note": self.note.take(),
         });

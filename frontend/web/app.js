@@ -51,7 +51,7 @@ Object.assign(translations.ru,{
  'The experimental renderer may not fully display some websites':'Экспериментальный движок может отображать сайты неполно'
 })
 Object.assign(translations.en,{
- 'Фурри':'Furry','Питомец':'Pet','Показывать питомца поверх страниц и перемещать его по окну браузера':'Show the pet above pages and move it around the browser window','Загрузки':'Downloads','Идёт скачивание':'Download in progress',
+ 'Фурри':'Furry','Питомец':'Pet','Показывать питомца поверх страниц и перемещать его по окну браузера':'Show the pet above pages and move it around the browser window','Загрузки':'Downloads','Идёт скачивание':'Download in progress','Готово':'Done','Не удалось скачать':'Download failed',
  'Коты':'Cats','Выберите кота в браузере':'Choose the cat shown in the browser','Рыжий':'Orange','Чёрный':'Black',
  'Руководство по стилю':'Style guide',
  'Быстрые действия':'Quick actions',
@@ -778,20 +778,21 @@ $('yellow').onclick=()=>{$('frame').hidden=true;$('restore').hidden=false}
 $('restore').onclick=()=>{$('frame').hidden=false;$('restore').hidden=true}
 $('home').onclick=()=>visit(home);$('book').onclick=()=>visit('meow://bookmarks')
 function closeDownloadsPop(){const pop=$('downloads-pop');if(!pop.hidden)pop.hidden=true;$('downloads').setAttribute('aria-expanded','false')}
-function openDownloadsPop(count){
+function openDownloadsPop(count,name,status='active'){
  const pop=$('downloads-pop'),list=$('downloads-pop-list');list.textContent=''
  const card=el(list,'div','downloads-pop-card')
- const icon=el(card,'div','download-pop-icon');icon.innerHTML='<svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>'
+ const icon=el(card,'div','download-pop-icon'+(status==='done'?' done':status==='failed'?' failed':''))
+ icon.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>'
  const copy=el(card,'div','download-pop-copy')
- el(copy,'div','download-pop-name',count===1?'Загрузка файла':'Загрузки · '+count)
- el(copy,'div','download-pop-status','Идёт скачивание')
- const open=el(card,'button','download-pop-open','');open.title=tr('Загрузки');open.setAttribute('aria-label',tr('Загрузки'));open.innerHTML='<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';open.onclick=()=>{closeDownloadsPop();visit('meow://downloads')}
- pop.hidden=false;$('downloads').setAttribute('aria-expanded','true');clearTimeout(downloadsPopTimer);downloadsPopTimer=setTimeout(closeDownloadsPop,5000)
+ el(copy,'div','download-pop-name',name||tr('Загрузки'))
+ el(copy,'div','download-pop-status',status==='done'?tr('Готово'):status==='failed'?tr('Не удалось скачать'):tr('Идёт скачивание'))
+ const open=el(card,'button','download-pop-open','');open.title=tr('Загрузки');open.setAttribute('aria-label',tr('Загрузки'));open.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg>';open.onclick=()=>{closeDownloadsPop();visit('meow://downloads')}
+ pop.hidden=false;$('downloads').setAttribute('aria-expanded','true');clearTimeout(downloadsPopTimer);downloadsPopTimer=setTimeout(closeDownloadsPop,status==='active'?5000:3000)
 }
 $('downloads').onclick=e=>{
  e.stopPropagation()
  if(!$('downloads-pop').hidden){closeDownloadsPop();visit('meow://downloads');return}
- openDownloadsPop(Math.max(1,Number(downloadsItems.length||0)))
+ openDownloadsPop(Math.max(1,Number(downloadsItems.length||0)),downloadsItems.at(-1)?.name||'', 'active')
 }
 $('side').onclick=()=>popup($('side'),['bookmarks','history','settings'].map(k=>[...routes[k],()=>visit('meow://'+k)]),true)
 $('more').onclick=()=>popup($('more'),[
@@ -1079,8 +1080,8 @@ window.meowState=state=>{
  badge.textContent=downloadsCount>9?'9+':String(downloadsCount)
  downloadsButton.title=downloadsCount>0?tr('Загрузки')+' · '+downloadsCount:tr('Загрузки')
  downloadsButton.setAttribute('aria-label',downloadsButton.title)
- if(downloadsCount>0&&!downloadsWasActive){openDownloadsPop(downloadsCount)}
- else if(downloadsCount===0&&downloadsWasActive){setTimeout(closeDownloadsPop,900)}
+ if(downloadsCount>0&&!downloadsWasActive){openDownloadsPop(downloadsCount,state.dlName||'', 'active')}
+ else if(downloadsCount===0&&downloadsWasActive){openDownloadsPop(1,state.dlName||'', 'done')}
  downloadsWasActive=downloadsCount>0
  const byId=new Map((state.tabs||[]).filter(x=>Number.isSafeInteger(x.uiId)).map(x=>[x.uiId,x]))
  for(const tab of tabs){

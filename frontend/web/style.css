@@ -189,6 +189,7 @@ nav { position: relative; z-index: 3; height: var(--toolbar-height); padding: 0 
 .download-pop-name { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .download-pop-status { margin-top: 3px; color: var(--muted); font-size: 11px; }
 .download-pop-open { width: 30px; height: 30px; border-radius: 8px; }
+.download-pop-open svg { width: 15px; height: 15px; }
 @keyframes download-bounce { 50% { transform: translateY(2px); } }
 nav > button, .mini { width: 32px; height: 32px; }
 #omni { flex: 1; min-width: 0; position: relative; display: flex; align-items: center; height: 34px; padding: 0 4px; margin: 0 4px; border-radius: 17px; background: var(--field); border: 1px solid var(--line); }
