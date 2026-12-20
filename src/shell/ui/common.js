@@ -19,7 +19,10 @@ const dict={
   importTitle:'Import bookmarks',importChrome:'From Chrome',importBrave:'From Brave',importFirefox:'From Firefox',
   imported:'Imported {0} bookmarks',importNone:'No bookmarks found',importFailed:'Import failed',
   pageTimeout:'Page load timed out',pageUnresponsive:'This page stopped responding',pageRecovered:'Page view restored',addressBlocked:'Address blocked',openedExternally:'Opened in another app',
-  sessionsSaved:'Website sessions and logins are saved in the browser profile'
+  sessionsSaved:'Website sessions and logins are saved in the browser profile',
+  searchDownloads:'Search downloads',clearFinished:'Clear finished',allDownloads:'All',
+  runningDownloads:'Running',finishedDownloads:'Finished',failedDownloads:'Failed',
+  totalDownloads:'Total downloads',noDownloadMatches:'No matching downloads'
  },
  ru:{
   newTab:'Новая вкладка (Ctrl+T)',newTabShort:'Новая вкладка',back:'Назад (Alt+←)',
@@ -40,10 +43,13 @@ const dict={
   importTitle:'Импорт закладок',importChrome:'Из Chrome',importBrave:'Из Brave',importFirefox:'Из Firefox',
   imported:'Импортировано закладок: {0}',importNone:'Закладки не найдены',importFailed:'Не удалось импортировать',
   pageTimeout:'Истекло время ожидания загрузки страницы',pageUnresponsive:'Страница перестала отвечать',pageRecovered:'Вкладка восстановлена',addressBlocked:'Адрес заблокирован',openedExternally:'Открыто в другом приложении',
-  sessionsSaved:'Сессии и входы на сайтах сохраняются в профиле браузера'
+  sessionsSaved:'Сессии и входы на сайтах сохраняются в профиле браузера',
+  searchDownloads:'Поиск загрузок',clearFinished:'Очистить завершённые',allDownloads:'Все',
+  runningDownloads:'Идут',finishedDownloads:'Завершённые',failedDownloads:'С ошибкой',
+  totalDownloads:'Всего загрузок',noDownloadMatches:'Загрузки не найдены'
  }
 };
-const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.13.1'};
+const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.15.0'};
 window.M=(key,...args)=>{
  const table=dict[(window.meowSettings||initial).lang]||dict.en;
  let s=table[key]??dict.en[key]??key;

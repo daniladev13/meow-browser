@@ -32,14 +32,14 @@ select{background:var(--card);min-width:150px}
  </div>
  <div class="hint" data-i18n="sessionsSaved">Website sessions and logins are saved in the browser profile</div>
 </div>
-<div class="card"><div class="row"><label data-i18n="version">Version</label><span id="version">0.13.1</span></div></div>
+<div class="card"><div class="row"><label data-i18n="version">Version</label><span id="version">0.15.0</span></div></div>
 </main>
 <script>
 const $=id=>document.getElementById(id),send=o=>window.ipc.postMessage(JSON.stringify(o));
 function sync(){
  const s=window.meowSettings||{};
  for(const key of ['theme','lang','engine'])if(s[key])$(key).value=s[key];
- $('version').textContent=s.version||'0.13.1';
+ $('version').textContent=s.version||'0.15.0';
 }
 function change(){
  send({cmd:'settings',theme:$('theme').value,lang:$('lang').value,engine:$('engine').value});

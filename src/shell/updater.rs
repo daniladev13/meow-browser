@@ -371,12 +371,12 @@ mod tests {
         assert!(matches!(
             parse_release(
                 &response(
-                    "v0.14.0",
+                    "v0.15.0",
                     &format!("sha256:{}", "a".repeat(64)),
-                    "https://github.com/daniladev13/meow-browser/releases/download/v0.14.0/setup.exe",
+                    "https://github.com/daniladev13/meow-browser/releases/download/v0.15.0/setup.exe",
                     1024
                 ),
-                "0.13.1"
+                "0.14.0"
             ),
             Ok(Check::Available(_))
         ));
@@ -392,19 +392,19 @@ mod tests {
     #[test]
     fn refuses_unverifiable_or_untrusted_assets() {
         let no_digest = response(
-            "v0.14.0",
+            "v0.15.0",
             "",
-            "https://github.com/daniladev13/meow-browser/releases/download/v0.14.0/setup.exe",
+            "https://github.com/daniladev13/meow-browser/releases/download/v0.15.0/setup.exe",
             1024,
         );
-        assert!(parse_release(&no_digest, "0.13.1").is_err());
+        assert!(parse_release(&no_digest, "0.14.0").is_err());
         let untrusted_url = response(
-            "v0.14.0",
+            "v0.15.0",
             &format!("sha256:{}", "a".repeat(64)),
             "https://example.com/setup.exe",
             1024,
         );
-        assert!(parse_release(&untrusted_url, "0.13.1").is_err());
+        assert!(parse_release(&untrusted_url, "0.14.0").is_err());
     }
 
     #[test]

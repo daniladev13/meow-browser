@@ -2,7 +2,7 @@
 
 [Website](https://meowbrowser.vercel.app/) · [Releases](https://github.com/daniladev13/meow-browser/releases/latest) · [Build](#build-and-run) · [Limitations](#limitations) · [Architecture](docs/ARCHITECTURE.md)
 
-Current source release target: **v0.14.0 · build 14**.
+Current source release target: **v0.15.0 · build 15**.
 
 MeowBrowser is a lightweight desktop browser written in Rust. The browser
 interface is the actual HTML/CSS/JavaScript application in `frontend/web/`,

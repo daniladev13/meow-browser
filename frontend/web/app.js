@@ -404,7 +404,7 @@ function aboutPage(){
  mark.src=catSrc();mark.alt='Meow'
  const name=el(identity,'div')
  el(name,'h1','','Meow Browser')
- el(name,'p','about-build','v'+(desktop?.version||'0.14.0')+' · build '+(desktop?.build||14))
+ el(name,'p','about-build','v'+(desktop?.version||'0.15.0')+' · build '+(desktop?.build||15))
  if(desktop){
   const card=el(shell,'div','about-update-card'),detail=el(card,'div','about-update-detail')
   el(detail,'h2','','Обновления')
@@ -417,11 +417,11 @@ function aboutPage(){
  button(links,'Руководство по стилю','about',()=>visit('meow://guide'),'soft about-guide')
 }
 const newsRequests=new Set(),newsResults=new Map()
-function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.14.0')+'.'+lang}
+function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.15.0')+'.'+lang}
 function appendReleaseHighlights(target,html){
  const template=document.createElement('template');template.innerHTML=html
  const source=template.content.querySelector('main')
- if(!source||source.dataset.version!==(desktop?.version||'0.14.0'))return false
+ if(!source||source.dataset.version!==(desktop?.version||'0.15.0'))return false
  const allowed=new Set(['SECTION','ARTICLE','H2','H3','H4','P','UL','OL','LI','STRONG','EM','CODE','PRE','BR'])
  let count=0
  function append(parent,node,depth){
@@ -436,7 +436,7 @@ function appendReleaseHighlights(target,html){
 }
 function updatePage(){
  const shell=el(page,'div','news-page'),hero=el(shell,'div','news-hero'),copy=el(hero,'div')
- el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.14.0'))
+ el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.15.0'))
  el(copy,'h1','','Meow стал ещё лучше');el(copy,'p','','Вы используете последнюю установленную версию.')
  button(copy,'Начать работу','home',()=>visit(home),'primary')
  const mark=el(hero,'img','news-logo');mark.src=catSrc();mark.alt='Meow'

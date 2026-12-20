@@ -2,6 +2,7 @@
 //! Хранится одним JSON-файлом рядом с профилем WebView.
 use std::{
     fs,
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -116,12 +117,25 @@ pub struct Bookmark {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: u32,
+    pub name: String,
+    pub url: String,
+    pub path: PathBuf,
+    pub state: u8,
+    pub started_at: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub settings: Settings,
     pub history: Vec<HistoryEntry>,
     pub bookmarks: Vec<Bookmark>,
     pub next_bookmark: u32,
+    pub downloads: Vec<DownloadRecord>,
+    pub next_download: u32,
 }
 
 impl Default for Profile {
@@ -131,6 +145,8 @@ impl Default for Profile {
             history: Vec::new(),
             bookmarks: Vec::new(),
             next_bookmark: 1,
+            downloads: Vec::new(),
+            next_download: 1,
         }
     }
 }
@@ -160,7 +176,7 @@ impl Profile {
 
 #[cfg(test)]
 mod tests {
-    use super::Theme;
+    use super::*;
 
     #[test]
     fn parses_all_appearance_themes_and_legacy_defaults() {
@@ -170,5 +186,26 @@ mod tests {
         assert_eq!(Theme::parse("summer"), Some(Theme::Summer));
         assert_eq!(Theme::parse("furry"), Some(Theme::Furry));
         assert_eq!(Theme::parse("system"), None);
+    }
+
+    #[test]
+    fn profile_round_trips_download_history() {
+        let mut profile = Profile::default();
+        profile.downloads.push(DownloadRecord {
+            id: 7,
+            name: "meow.zip".into(),
+            url: "https://example.org/meow.zip".into(),
+            path: std::path::PathBuf::from("C:\\Downloads\\meow.zip"),
+            state: 1,
+            started_at: 1234,
+            size: 8192,
+        });
+        profile.next_download = 8;
+        let encoded = serde_json::to_string(&profile).unwrap();
+        let restored: Profile = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.next_download, 8);
+        assert_eq!(restored.downloads.len(), 1);
+        assert_eq!(restored.downloads[0].name, "meow.zip");
+        assert_eq!(restored.downloads[0].size, 8192);
     }
 }

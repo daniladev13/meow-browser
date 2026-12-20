@@ -46,7 +46,7 @@ use tao::platform::windows::WindowExtWindows as TaoWindowExt;
 #[cfg(windows)]
 use wry::WebViewExtWindows;
 
-use state::{Bookmark, HistoryEntry, Lang, Profile, Theme, now_millis};
+use state::{Bookmark, DownloadRecord, HistoryEntry, Lang, Profile, Theme, now_millis};
 
 /// Начальная позиция WebView страницы, пока интерфейс не передал её точные границы.
 const TOOLBAR: f64 = 90.0;
@@ -211,6 +211,8 @@ struct Download {
     name: String,
     url: String,
     path: PathBuf,
+    started_at: u64,
+    size: u64,
     /// 0 — идёт, 1 — готово, 2 — ошибка
     state: u8,
 }
@@ -1271,9 +1273,27 @@ impl App {
         let list: Vec<_> = self
             .downloads
             .iter()
-            .map(|d| serde_json::json!({"id": d.id, "name": d.name, "url": d.url, "path": d.path.to_string_lossy(), "state": d.state}))
+            .map(|d| serde_json::json!({"id": d.id, "name": d.name, "url": d.url, "path": d.path.to_string_lossy(), "started_at": d.started_at, "size": d.size, "state": d.state}))
             .collect();
         self.post_internal("downloads", "meowDownloads", serde_json::Value::Array(list));
+    }
+
+    fn sync_download_profile(&mut self) {
+        self.profile.downloads = self
+            .downloads
+            .iter()
+            .map(|d| DownloadRecord {
+                id: d.id,
+                name: d.name.clone(),
+                url: d.url.clone(),
+                path: d.path.clone(),
+                state: d.state,
+                started_at: d.started_at,
+                size: d.size,
+            })
+            .collect();
+        self.profile.next_download = self.next_dl;
+        self.profile.save();
     }
 
     fn push_history(&self) {
@@ -1892,10 +1912,12 @@ impl App {
             (Some(_), "dl-remove") => {
                 self.downloads
                     .retain(|d| Some(d.id) != id_arg || d.state == 0);
+                self.sync_download_profile();
                 self.push_downloads();
             }
             (Some(_), "dl-clear") => {
                 self.downloads.retain(|d| d.state == 0);
+                self.sync_download_profile();
                 self.push_downloads();
             }
             _ => {}
@@ -2040,11 +2062,14 @@ impl App {
                     name,
                     url,
                     path,
+                    started_at: now_millis(),
+                    size: 0,
                     state: 0,
                 });
                 self.next_dl += 1;
                 self.push_state();
                 self.push_downloads();
+                self.sync_download_profile();
             }
             Ev::DlDone(url, path, ok) => {
                 self.log(format!("download done {url} ok={ok} path={path:?}"));
@@ -2059,6 +2084,7 @@ impl App {
                     if let Some(p) = path {
                         d.path = p;
                     }
+                    d.size = std::fs::metadata(&d.path).ok().map(|m| m.len()).unwrap_or(d.size);
                     finished_name = Some(d.name.clone());
                 }
                 if let Some(name) = finished_name {
@@ -2070,6 +2096,7 @@ impl App {
                 }
                 self.push_state();
                 self.push_downloads();
+                self.sync_download_profile();
             }
             Ev::UpdateChecked(result, silent) => {
                 self.update_checking = false;
@@ -2231,6 +2258,26 @@ fn main() {
     let data = util::data_dir();
     let _ = std::fs::create_dir_all(&data);
     let profile = Profile::load();
+    let saved_downloads: Vec<Download> = profile
+        .downloads
+        .iter()
+        .map(|d| Download {
+            id: d.id,
+            name: d.name.clone(),
+            url: d.url.clone(),
+            path: d.path.clone(),
+            started_at: d.started_at,
+            size: d.size,
+            state: if d.state == 0 { 2 } else { d.state },
+        })
+        .collect();
+    let next_dl = profile.next_download.max(
+        saved_downloads
+            .iter()
+            .map(|d| d.id.saturating_add(1))
+            .max()
+            .unwrap_or(1),
+    );
     let mut ctx = WebContext::new(Some(data));
     let (w, h) = host.size();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -2307,8 +2354,8 @@ window.meowDesktop={{
         cat_engine_epoch: 0,
         cat_engine: None,
         last_content_tab: None,
-        downloads: Vec::new(),
-        next_dl: 1,
+        downloads: saved_downloads,
+        next_dl,
         note: None,
         blocked: util::blocklist_json(),
         profile,
