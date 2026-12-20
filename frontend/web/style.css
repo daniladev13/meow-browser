@@ -170,6 +170,13 @@ header button, #tabs { -webkit-app-region: no-drag; app-region: no-drag; }
 }
 
 nav { position: relative; z-index: 3; height: var(--toolbar-height); padding: 0 8px; gap: 2px; background: var(--bg); box-shadow: 0 1px 5px #0000000d; border-bottom: 1px solid var(--line); }
+#findbar { position: absolute; right: 14px; top: calc(var(--title-height) + var(--toolbar-height) + 8px); z-index: 20; height: 44px; display: grid; grid-template-columns: minmax(180px,260px) 58px 34px 34px 34px; align-items: center; gap: 4px; padding: 5px 6px 5px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: var(--shadow); }
+#findbar[hidden] { display: none; }
+#find-input { min-width: 0; height: 32px; border: 0; outline: 0; background: var(--subtle); color: var(--fg); border-radius: 10px; padding: 0 10px; }
+#find-input:focus { box-shadow: 0 0 0 2px var(--focus); }
+#find-count { color: var(--muted); font-size: 12px; text-align: center; }
+#findbar button { width: 34px; height: 34px; border-radius: 9px; }
+#findbar svg { width: 16px; height: 16px; }
 nav > button, .mini { width: 32px; height: 32px; }
 #omni { flex: 1; min-width: 0; position: relative; display: flex; align-items: center; height: 34px; padding: 0 4px; margin: 0 4px; border-radius: 17px; background: var(--field); border: 1px solid var(--line); }
 #omni:focus-within { border-color: var(--focus); }

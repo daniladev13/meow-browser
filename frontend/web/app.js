@@ -109,7 +109,7 @@ Object.assign(translations.ru,{
  'Meow Browser has been updated':'Браузер обновлён',
  'The update failed. The previous version was restored.':'Не удалось обновить браузер. Предыдущая версия восстановлена.'
 })
-const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:false,pet:false,petPosition:{x:.72,y:.54}}
+const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:true,pet:false,petPosition:{x:.72,y:.54}}
 const cats={orange:'meow.png',black:'meow2.png'}
 const initial=[['Google','https://google.com'],['YouTube','https://youtube.com'],['GitHub','https://github.com'],['Википедия','https://ru.wikipedia.org']].map(([name,url])=>({name,url}))
 function read(k,f){try{return JSON.parse(localStorage.getItem('meow.'+k))??f}catch{return f}}
@@ -809,7 +809,7 @@ $('tabs').addEventListener('wheel',e=>{
  if(bar.scrollWidth>bar.clientWidth&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();bar.scrollLeft+=e.deltaY}
 },{passive:false})
 window.addEventListener('resize',hide)
-window.addEventListener('pagehide',persist);document.onkeydown=e=>{if($('modal').open||$('confirmation').open)return;if(e.key==='Escape'){const anchor=menu.anchor;hide();if(anchor)anchor.focus();else if(document.activeElement===a)a.blur()}if(e.altKey&&e.key.toLowerCase()==='d'){e.preventDefault();a.focus();a.select()}if(e.altKey&&e.key.toLowerCase()==='n'){e.preventDefault();create()}}
+window.addEventListener('pagehide',persist);document.onkeydown=e=>{if($('modal').open||$('confirmation').open)return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='f'){e.preventDefault();showFindBar();return}if(e.key==='Escape'&&!$('findbar').hidden){$('findbar').hidden=true;return}if(e.key==='Escape'){const anchor=menu.anchor;hide();if(anchor)anchor.focus();else if(document.activeElement===a)a.blur()}if(e.altKey&&e.key.toLowerCase()==='d'){e.preventDefault();a.focus();a.select()}if(e.altKey&&e.key.toLowerCase()==='n'){e.preventDefault();create()}}
 menu.onkeydown=e=>{
  const items=[...menu.querySelectorAll('button:not(:disabled)')],index=items.indexOf(document.activeElement)
  if(!items.length||!['ArrowUp','ArrowDown','Home','End'].includes(e.key))return
@@ -1085,8 +1085,25 @@ window.meowState=state=>{
  renderTabs()
  requestAnimationFrame(measureNativeView)
 }
+let findQuery=''
+function showFindBar(){
+ const bar=$('findbar');bar.hidden=false
+ const input=$('find-input');input.value=findQuery||'';input.focus();input.select()
+}
+function runPageFind(forward=true){
+ const query=$('find-input').value;findQuery=query
+ $('find-count').textContent=query?'…':''
+ if(desktop?.find)desktop.find(query,forward)
+ else if(query)window.find(query,false,false,forward,false,false,false,false)
+}
+$('find-input').oninput=()=>runPageFind(true)
+$('find-input').onkeydown=e=>{if(e.key==='Enter')runPageFind(!e.shiftKey)}
+$('find-prev').onclick=()=>runPageFind(false)
+$('find-next').onclick=()=>runPageFind(true)
+$('find-close').onclick=()=>{$('findbar').hidden=true;$('find-input').blur()}
 window.meowBrowserCommand=command=>{
  if(command==='dismiss'){sentOverlay='';hide()}
+ else if(command==='find')showFindBar()
  else if(command==='new')create()
  else if(command==='close')remove(t)
  else if(command==='reload')$('reload').click()

@@ -1635,7 +1635,7 @@ impl App {
 
     fn key(&mut self, cmd: &str) {
         match cmd {
-            "newtab" | "closetab" | "focusaddr" | "reload" | "back" | "forward"
+            "newtab" | "closetab" | "focusaddr" | "find" | "reload" | "back" | "forward"
             | "nexttab" | "prevtab" | "reopen" | "bookmark" | "home" => self.ui_command(cmd),
             // Ctrl+1…9: «tab:1» … «tab:9»; страницы присылают только такие строки.
             c if c.len() == 5
@@ -1670,6 +1670,20 @@ impl App {
         let trusted = util::internal_page(&uri).is_some();
         // Обычные сайты могут только сообщить о горячих клавишах, смене адреса и прогрессе.
         match cmd {
+            "find-page" => {
+                let query = msg["query"].as_str().unwrap_or("").chars().take(512).collect::<String>();
+                let forward = msg["forward"].as_bool().unwrap_or(true);
+                if let Some(t) = self.tabs.iter().find(|t| t.id == self.active) {
+                    if self.active_remote {
+                        let escaped = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".into());
+                        let script = format!(
+                            "(()=>{{const q={escaped};try{{window.find(q,false,false,{forward},false,false,false,false);return true}}catch(e){{return false}}}})()"
+                        );
+                        let _ = t.view.evaluate_script(&script);
+                    }
+                }
+                return;
+            }
             "key" => {
                 if let Some(v) = msg["v"].as_str() {
                     self.key(v);
@@ -2298,6 +2312,7 @@ window.meowDesktop={{
  show:(id,url,live,epoch,renderer,history,color_scheme)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-show",id,url,live,epoch,renderer,history,color_scheme}})),
  viewport:(x,y,width,height)=>window.ipc.postMessage(JSON.stringify({{cmd:"ui-bounds",x,y,width,height}})),
  input:event=>window.ipc.postMessage(JSON.stringify({{cmd:"engine-input",event}})),
+ find:(query,forward)=>window.ipc.postMessage(JSON.stringify({{cmd:"find-page",query,forward}})),
  resetEngine:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
  reload:()=>window.ipc.postMessage(JSON.stringify({{cmd:"reload"}})),
  window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),

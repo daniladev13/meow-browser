@@ -1,5 +1,5 @@
 // Evaluated once per document. Only JSON crosses the renderer boundary.
-((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument,parseCssDeclarations,parseCssRules,queryCssDOM) => {
+((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument,parseCssDeclarations,parseCssRules,queryCssDOM,initialStorage="{}") => {
   // QuickJS builds used by older packaged runtimes do not expose every ES2022
   // helper. Install small spec-compatible fallbacks before page code runs.
   if (!Array.prototype.at) Object.defineProperty(Array.prototype,"at",{
@@ -87,6 +87,7 @@
   const networkQueue = [], networkPending = new Map();
   const mediaOps=[];let mediaBytes=0,mediaSerial=0,mediaTrackSerial=0;
   const cookieWrites=[];
+  const storageWrites=[];
   let pendingNavigation=null;
   let documentReady=false;const insertedScripts=new WeakSet();
   const customDefinitions=new Map(),customWaiters=new Map(),customUpgraded=new WeakSet(),customConnected=new WeakSet(),constructionStack=[],shadowRoots=new WeakMap();
@@ -778,9 +779,14 @@
   const makeStorage=()=>{
     const values=new Map();return {get length(){return values.size},key:i=>[...values.keys()][Number(i)]??null,
       getItem:k=>values.has(String(k))?values.get(String(k)):null,
-      setItem:(k,v)=>values.set(String(k),String(v)),removeItem:k=>values.delete(String(k)),clear:()=>values.clear()};
+      setItem:(k,v)=>{k=String(k);v=String(v);values.set(k,v);if(storageWrites.length<64)storageWrites.push(["set",k,v])},
+      removeItem:k=>{k=String(k);values.delete(k);if(storageWrites.length<64)storageWrites.push(["remove",k,""])},
+      clear:()=>{values.clear();if(storageWrites.length<64)storageWrites.push(["clear","",""])}};
   };
-  globalThis.localStorage=makeStorage();globalThis.sessionStorage=makeStorage();
+  let localValues={};try{localValues=JSON.parse(initialStorage)||{}}catch(e){localValues={}}
+  const localStorage=makeStorage();for(const [key,value] of Object.entries(localValues)){if(typeof value==="string")localStorage.setItem(key,value);storageWrites.length=0}
+  const sessionStorage=makeStorage();
+  globalThis.localStorage=localStorage;globalThis.sessionStorage=sessionStorage;
   globalThis.navigator={userAgent:"MeowBrowser CatEngine",appName:"MeowBrowser",platform:"CatEngine",language:"en-US",languages:["en-US"],onLine:true,cookieEnabled:false};
   globalThis.devicePixelRatio=1;globalThis.innerWidth=1280;globalThis.innerHeight=800;
   const inheritedCss=new Set(["color","font-family","font-size","font-style","font-variant","font-weight","line-height","letter-spacing","text-align","text-indent","text-transform","visibility","white-space","word-spacing","cursor"]);
@@ -1322,7 +1328,7 @@
     else if(action===-8){return !!pendingNavigation&&["visit","replace","reload"].includes(pendingNavigation.kind)}
     else {
       activeButtons=new Map();
-      const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),media_ops:mediaOps.splice(0,4),cookie_writes:cookieWrites.splice(0,32),document_url:locationParts.href};
+      const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),media_ops:mediaOps.splice(0,4),cookie_writes:cookieWrites.splice(0,32),storage_writes:storageWrites.splice(0,64),document_url:locationParts.href};
       if(pendingNavigation){snapshot.navigation=pendingNavigation;pendingNavigation=null}
       return stringify(snapshot);
     }

@@ -2,6 +2,7 @@
 pub mod cache;
 pub mod cookies;
 pub mod fetch_api;
+pub mod storage;
 use crate::adblock;
 use encoding_rs::{Encoding, UTF_8};
 use std::sync::Arc;

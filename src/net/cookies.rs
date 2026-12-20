@@ -34,6 +34,74 @@ impl CookieEntry {
 }
 
 static JAR: Mutex<Vec<CookieEntry>> = Mutex::new(Vec::new());
+static RESTORED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredCookie {
+    origin: String,
+    name: String,
+    value: String,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    expires_unix: Option<i64>,
+}
+
+fn cookie_file() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("MeowBrowser")
+        .join("profile")
+        .join("cookies.json")
+}
+
+fn restore_once() {
+    RESTORED.get_or_init(|| {
+        let Ok(text) = std::fs::read_to_string(cookie_file()) else { return };
+        let Ok(stored) = serde_json::from_str::<Vec<StoredCookie>>(&text) else { return };
+        let now = SystemTime::now();
+        let mut jar = JAR.lock().unwrap();
+        jar.clear();
+        for item in stored.into_iter().take(MAX_COOKIES) {
+            if item.origin.len() > 4096 || item.name.len() > MAX_NAME || item.value.len() > MAX_VALUE || item.path.len() > MAX_PATH {
+                continue;
+            }
+            let expires = item.expires_unix.and_then(|seconds| {
+                if seconds <= 0 { None } else { UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64)) }
+            });
+            jar.push(CookieEntry {
+                origin: item.origin,
+                name: item.name,
+                value: item.value,
+                path: item.path,
+                secure: item.secure,
+                http_only: item.http_only,
+                expires,
+            });
+        }
+        remove_expired(&mut jar, now);
+    });
+}
+
+fn persist() {
+    let jar = JAR.lock().unwrap();
+    let stored: Vec<_> = jar.iter().filter(|entry| !entry.expired(SystemTime::now())).map(|entry| StoredCookie {
+        origin: entry.origin.clone(),
+        name: entry.name.clone(),
+        value: entry.value.clone(),
+        path: entry.path.clone(),
+        secure: entry.secure,
+        http_only: entry.http_only,
+        expires_unix: entry.expires.and_then(|time| match time.duration_since(UNIX_EPOCH) { Ok(duration) => Some(duration.as_secs().min(i64::MAX as u64) as i64), Err(_) => None }),
+    }).collect();
+    if let Ok(text) = serde_json::to_string(&stored) {
+        let path = cookie_file();
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() { let _ = std::fs::remove_file(&path); let _ = std::fs::rename(&tmp, &path); }
+    }
+}
 
 fn origin_of(url: &Url) -> String {
     url.origin().ascii_serialization()
@@ -114,6 +182,7 @@ fn delete_cookie(jar: &mut Vec<CookieEntry>, origin: &str, name: &str, path: &st
 /// Parse and store all `Set-Cookie` headers from a trusted HTTP response.
 /// Returns the number of accepted cookie writes (used by tests/diagnostics).
 pub fn store_from_headers(url: &Url, headers: &ureq::http::HeaderMap) -> usize {
+    restore_once();
     let origin_key = origin_of(url);
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let now = SystemTime::now();
@@ -189,12 +258,15 @@ pub fn store_from_headers(url: &Url, headers: &ureq::http::HeaderMap) -> usize {
         );
         accepted += 1;
     }
+    drop(jar);
+    persist();
     accepted
 }
 
 /// Apply a `document.cookie = value` write. JS may never create/overwrite or
 /// delete an HttpOnly cookie; attributes in the JS string are not trusted.
 pub fn set_js(document_url: &str, raw: &str) -> Result<(), String> {
+    restore_once();
     if raw.len() > 4096 {
         return Err("Cookie value is too long".into());
     }
@@ -231,6 +303,8 @@ pub fn set_js(document_url: &str, raw: &str) -> Result<(), String> {
             expires: None,
         },
     );
+    drop(jar);
+    persist();
     Ok(())
 }
 
@@ -259,6 +333,7 @@ fn matching<'a>(
 
 /// Cookies visible through `document.cookie` for the document URL.
 pub fn visible_for(document_url: &str) -> String {
+    restore_once();
     let Ok(url) = Url::parse(document_url) else {
         return String::new();
     };
@@ -276,6 +351,7 @@ pub fn visible_for(document_url: &str) -> String {
 /// Names of HttpOnly cookies matching this document, for suppressing
 /// optimistic `document.cookie` writes without exposing their values.
 pub fn http_only_names_for(document_url: &str) -> Vec<String> {
+    restore_once();
     let Ok(url) = Url::parse(document_url) else {
         return Vec::new();
     };
@@ -293,6 +369,7 @@ pub fn http_only_names_for(document_url: &str) -> Vec<String> {
 /// Build a Cookie request header for a subresource or fetch request. Cookies
 /// are attached only when the request origin equals the document origin.
 pub fn header_for_subresource(url: &Url, document: &Url) -> Option<String> {
+    restore_once();
     if origin_of(url) != origin_of(document) {
         return None;
     }
@@ -301,6 +378,7 @@ pub fn header_for_subresource(url: &Url, document: &Url) -> Option<String> {
 
 /// Build a Cookie request header for a top-level navigation hop.
 pub fn header_for_url(url: &Url) -> Option<String> {
+    restore_once();
     let now = SystemTime::now();
     let mut jar = JAR.lock().unwrap();
     remove_expired(&mut jar, now);
@@ -323,7 +401,10 @@ pub fn header_for_url(url: &Url) -> Option<String> {
 }
 
 pub fn clear() {
-    JAR.lock().unwrap().clear();
+    let mut jar = JAR.lock().unwrap();
+    jar.clear();
+    drop(jar);
+    persist();
 }
 
 /// Evict expired entries and return remaining count (also used for testing).

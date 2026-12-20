@@ -192,6 +192,7 @@ impl Job {
             csp: self.source.csp.clone(),
             cookies: crate::net::cookies::visible_for(&self.url),
             http_only_cookies: crate::net::cookies::http_only_names_for(&self.url),
+            local_storage: crate::net::storage::read(&self.url),
             color_scheme: self.source.color_scheme,
         };
         let body = serde_json::to_vec(&source).map_err(|error| error.to_string())?;
@@ -284,6 +285,7 @@ impl Job {
                         || snapshot.logs.len() > 32
                         || snapshot.requests.len() > 4
                         || snapshot.cookie_writes.len() > 32
+                        || snapshot.storage_writes.len() > 64
                         || snapshot.root.tag != "#document"
                     {
                         return Err("Неверный снимок JS".into());
@@ -305,6 +307,25 @@ impl Job {
                             if let Err(error) = crate::net::cookies::set_js(cookie_url, write) {
                                 if snapshot.logs.len() < 32 {
                                     snapshot.logs.push(format!("Cookie: {error}"));
+                                }
+                            }
+                            let storage_url = url::Url::parse(&snapshot.document_url)
+                                .ok()
+                                .filter(|url| {
+                                    url::Url::parse(&self.url)
+                                        .ok()
+                                        .is_some_and(|document| super::same_origin(&document, url))
+                                })
+                                .map(|_| snapshot.document_url.as_str());
+                            if let Some(storage_url) = storage_url {
+                                for write in &snapshot.storage_writes {
+                                    if write.len() != 3 { continue; }
+                                    match write[0].as_str() {
+                                        "set" => crate::net::storage::set(storage_url, &write[1], &write[2]),
+                                        "remove" => crate::net::storage::remove(storage_url, &write[1]),
+                                        "clear" => crate::net::storage::clear(storage_url),
+                                        _ => {}
+                                    }
                                 }
                             }
                         }

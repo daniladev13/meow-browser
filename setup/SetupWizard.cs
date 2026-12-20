@@ -544,8 +544,8 @@ internal sealed class WelcomeForm : WizardForm
         pathBox.Size = new Size(442, 30);
         pathBox.Font = new Font("Segoe UI", 9F);
         pathBox.Text = previous == null
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Programs", "MeowBrowser")
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "MeowBrowser")
             : previous.InstallPath;
         Controls.Add(pathBox);
 

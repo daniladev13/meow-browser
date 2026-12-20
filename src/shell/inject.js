@@ -19,6 +19,8 @@
   if(c&&!e.altKey){
    if(k==='t')v=e.shiftKey?'reopen':'newtab';
    else if(k==='w')v='closetab';else if(k==='l')v='focusaddr';
+   else if(k==='f')v='find';
+   else if(k==='f')v='find';
    else if(k==='r')v='reload';else if(k==='tab')v=e.shiftKey?'prevtab':'nexttab';else if(k==='j')v='downloads';
    else if(k==='d'&&!e.shiftKey)v='bookmark';
    else if(k==='i'&&e.shiftKey)v='devtools';

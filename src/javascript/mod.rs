@@ -56,6 +56,8 @@ struct WorkerSource {
     #[serde(default)]
     http_only_cookies: Vec<String>,
     #[serde(default)]
+    local_storage: String,
+    #[serde(default)]
     color_scheme: crate::css::ColorScheme,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -414,6 +416,8 @@ struct Snapshot {
     #[serde(default)]
     cookie_writes: Vec<String>,
     #[serde(default)]
+    storage_writes: Vec<Vec<String>>,
+    #[serde(default)]
     navigation: Option<RawNavigation>,
     #[serde(default)]
     media_ops:Vec<media::MediaOp>,
@@ -672,6 +676,7 @@ pub fn worker() -> Result<(), String> {
         &source.styles,
         &source.cookies,
         &source.http_only_cookies,
+        &source.local_storage,
         source.color_scheme,
         &source.modules,
         |json, delay| {
@@ -768,7 +773,7 @@ fn run_with_color_scheme(
     color_scheme: crate::css::ColorScheme,
     exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
 ) -> Result<(), String> {
-    run_with_modules(src,base_url,headers,external_scripts,external_styles,initial_cookies,http_only_cookies,color_scheme,&modules::ModuleGraph::default(),exchange)
+    run_with_modules(src,base_url,headers,external_scripts,external_styles,initial_cookies,http_only_cookies,"",color_scheme,&modules::ModuleGraph::default(),exchange)
 }
 fn run_with_modules(
     src: &str,
@@ -778,6 +783,7 @@ fn run_with_modules(
     external_styles: &[(String, String)],
     initial_cookies: &str,
     http_only_cookies: &[String],
+    initial_storage: &str,
     color_scheme: crate::css::ColorScheme,
     module_graph:&modules::ModuleGraph,
     mut exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
@@ -893,7 +899,7 @@ fn run_with_modules(
         let css_query=Function::new(ctx.clone(),|tree:String,selector:String|{
             crate::css::web_query(&tree,&selector).and_then(|values|serde_json::to_string(&values).ok())
         }).map_err(&error)?;
-        let mut args = rquickjs::function::Args::new(ctx.clone(),14);
+        let mut args = rquickjs::function::Args::new(ctx.clone(),15);
         args.push_arg(json).map_err(&error)?;
         args.push_arg(base_url).map_err(&error)?;
         args.push_arg(style_json).map_err(&error)?;
@@ -908,6 +914,7 @@ fn run_with_modules(
         args.push_arg(css_declarations).map_err(&error)?;
         args.push_arg(css_rules).map_err(&error)?;
         args.push_arg(css_query).map_err(&error)?;
+        args.push_arg(initial_storage).map_err(&error)?;
         let dispatch: Function = init
             .call_arg(args)
             .map_err(|e| {
@@ -1218,7 +1225,7 @@ mod tests {
         let mut graph=modules::ModuleGraph::default();
         graph.sources.insert("https://example.org/dep.js".into(),"export const value='module works';".into());
         let mut serialized=None;
-        run_with_modules(html,"https://example.org/",&[],&Default::default(),&[],"",&[],crate::css::ColorScheme::Light,&graph,|json,_|{serialized=Some(json.to_owned());Ok(None)}).unwrap();
+        run_with_modules(html,"https://example.org/",&[],&Default::default(),&[],"",&[],"",crate::css::ColorScheme::Light,&graph,|json,_|{serialized=Some(json.to_owned());Ok(None)}).unwrap();
         let snapshot:Snapshot=serde_json::from_str(&serialized.unwrap()).unwrap();
         let page=layout::from_dom("https://example.org/",&snapshot.root,|_|None);
         assert_eq!(page.title,"module works|two");
