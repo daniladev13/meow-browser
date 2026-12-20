@@ -67,7 +67,7 @@ pub fn resolve(input: &str, engine: Engine) -> String {
     if let Some(rest) = lower.strip_prefix("meow://") {
         let page = rest.split(['?', '#']).next().unwrap_or("").trim_matches('/');
         return internal(match page {
-            "downloads" | "history" | "bookmarks" | "settings" | "engine" => page,
+            "downloads" | "history" | "bookmarks" | "settings" | "engine" | "update" => page,
             _ => "newtab",
         });
     }

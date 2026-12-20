@@ -2,6 +2,7 @@
 /build/
 /dist/
 /out/
+/setup/whats-new.*.html
 
 # IDE and local workspace state
 .vs/

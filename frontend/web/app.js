@@ -1,4 +1,4 @@
-let engineMediaDialog=null
+let engineMediaDialog=null,engineMediaStream=null
 const $=id=>document.getElementById(id), paths={
 plus:'M12 5v14M5 12h14',panel:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16',back:'M15 5l-7 7 7 7',forward:'M9 5l7 7-7 7',reload:'M20 10a8 8 0 1 0-2 8M20 4v6h-6',up:'M12 20V4m-7 7 7-7 7 7',x:'M6 6l12 12M6 18 18 6',star:'M12 2l3 7 7 .5-5.5 5 1.7 7L12 18l-6.2 3.5 1.7-7-5.5-5L9 9Z',chat:'M14 14a5.5 5.5 0 1 1-10 3l-1 3 3-1a5.5 5.5 0 0 1 8-5M9 9a6 6 0 1 1 11 4l1 3-3-1-3 1'}
 function icon(name){if(name==='more')return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>';return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>'}
@@ -80,6 +80,15 @@ Object.assign(translations.en,{
  'Проверить ещё раз':'Check again',
  'Автообновление сейчас доступно только в Windows.':'In-app updates are currently available on Windows only.',
  'Браузер обновлён':'Meow Browser has been updated',
+ 'Доступно обновление':'Update available',
+ 'Что нового':'What’s new',
+ 'Обновления':'Updates',
+ 'Проверяйте наличие новых версий браузера.':'Check for new browser versions.',
+ 'Meow стал ещё лучше':'Meow keeps getting better',
+ 'Вы используете последнюю установленную версию.':'You’re running the latest installed version.',
+ 'Загружаем новинки выпуска…':'Loading release highlights…',
+ 'Описание этого выпуска пока недоступно.':'Release highlights are currently unavailable.',
+ 'Начать работу':'Start browsing',
  'Не удалось обновить браузер. Предыдущая версия восстановлена.':'The update failed. The previous version was restored.'
 })
 Object.assign(translations.ru,{
@@ -119,8 +128,13 @@ const themeCodes={'Обычная':'normal','Тёмная':'dark','Зимняя'
 function themeCode(){return themeCodes[prefs.theme]||'normal'}
 function syncTheme(){nativeSend({cmd:'settings',theme:themeCode()==='normal'?'light':themeCode()})}
 function darkTheme(){return themeCode()==='dark'}
-const routes={newtab:['New Tab','plus'],settings:['Настройки','sliders'],'settings/appearance':['Внешний вид','theme'],'settings/search':['Поисковая система','find'],'settings/engine':['Page renderer','globe'],'settings/privacy':['Конфиденциальность','shield'],history:['История','clock'],bookmarks:['Закладки','bookmark'],about:['О Meow','about'],guide:['Руководство по стилю','about'],engine:['Meow Engine','globe'],js:['JavaScript Lab','sliders']}
-const home='meow://newtab',current=()=>t.entries[t.pos],route=u=>u.slice(7),title=u=>tr(routes[route(u)]?.[0]||host(u)||'Страница не найдена')
+const routes={newtab:['New Tab','plus'],settings:['Настройки','sliders'],'settings/appearance':['Внешний вид','theme'],'settings/search':['Поисковая система','find'],'settings/engine':['Page renderer','globe'],'settings/privacy':['Конфиденциальность','shield'],history:['История','clock'],bookmarks:['Закладки','bookmark'],about:['О Meow','about'],update:['Что нового','up'],guide:['Руководство по стилю','about'],engine:['Meow Engine','globe'],js:['JavaScript Lab','sliders']}
+const home='meow://newtab',current=()=>t.entries[t.pos],route=u=>u.slice(7)
+function tabRoute(u){
+ const r=route(u)
+ return u.startsWith('meow://')&&routes[r]&&(r.startsWith('settings')||r==='about')?'settings':r
+}
+const title=u=>tr(routes[tabRoute(u)]?.[0]||host(u)||'Страница не найдена')
 const staticText=new WeakMap(),staticAttrs=new WeakMap()
 let appliedLocale=null
 function applyLocale(){
@@ -176,17 +190,25 @@ function notify(s,duration=2200){clearTimeout(timer);$('toast').textContent=tr(s
 let sentOverlay='[]'
 function updateOverlay(){
  if(!desktop)return
- const dialog=$('update-dialog')
- const rects=[menu,$('matches'),dialog].filter(node=>node===dialog?dialog.open:!node.hidden).map(node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})
+ const rects=[menu,$('matches'),...document.querySelectorAll('dialog[open]')].filter(node=>!node.hidden).map(node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})
  const pet=$('furry-pet');if(pet&&!pet.hidden){const r=pet.getBoundingClientRect();if(r.width>0&&r.height>0)rects.push({x:r.x,y:r.y,width:r.width,height:r.height})}
  const serialized=JSON.stringify(rects)
  if(serialized===sentOverlay)return
  sentOverlay=serialized;nativeSend({cmd:'ui-overlay',rects})
 }
 function dismiss(){if(active)active.setAttribute('aria-expanded','false');active?.removeAttribute('aria-activedescendant');active=null;choice=-1;$('matches').hidden=true;$('list').replaceChildren();$('links').hidden=!prefs.links;updateOverlay()}
-function hide(){dismiss();menu.anchor?.setAttribute('aria-expanded','false');menu.hidden=true;menu.anchor=null;updateOverlay()}
+const motionEnabled=()=>prefs.motion&&!matchMedia('(prefers-reduced-motion: reduce)').matches
+let menuCloseTimer
+function hide(){
+ dismiss();menu.anchor?.setAttribute('aria-expanded','false');menu.anchor=null
+ if(menu.hidden||menu.classList.contains('dismissed'))return
+ menu.inert=true
+ const finish=()=>{menu.hidden=true;menu.classList.remove('dismissed');updateOverlay()}
+ if(motionEnabled()){menu.classList.add('dismissed');menuCloseTimer=setTimeout(finish,140)}else finish()
+}
 function popup(anchor,rows,left=false){
  let same=!menu.hidden&&menu.anchor===anchor;hide();if(same)return
+ clearTimeout(menuCloseTimer);menu.classList.remove('dismissed');menu.inert=false
  menu.anchor=anchor;anchor.setAttribute('aria-expanded','true');menu.replaceChildren();menu.hidden=false
  rows.forEach(([name,i,fn])=>{if(name==='heading'){el(menu,'div','menu-label',i);return}if(!name)return el(menu,'hr');let b=button(menu,name,i,()=>{hide();fn()});b.disabled=!fn;b.setAttribute('role','menuitem');if(name==='Размер окна')b.classList.add('window-only')})
  let r=anchor.getBoundingClientRect(),f=$('frame').getBoundingClientRect()
@@ -195,7 +217,23 @@ function popup(anchor,rows,left=false){
  updateOverlay()
  menu.querySelector('button:not(:disabled)')?.focus({preventScroll:true})
 }
-function persist(){save('session',prefs.restore?{tabs,index:tabs.indexOf(t)}:null)}
+function showDialog(dialog){
+ if(dialog.open)return
+ dialog.classList.remove('dismissed');dialog.showModal();updateOverlay()
+}
+function dismissDialog(dialog,after=()=>{}){
+ if(!dialog.open||dialog.classList.contains('dismissed'))return
+ const finish=()=>{dialog.close();dialog.classList.remove('dismissed');updateOverlay();after()}
+ if(motionEnabled()){dialog.classList.add('dismissed');setTimeout(finish,150)}else finish()
+}
+for(const dialog of [$('modal'),$('confirmation')]){
+ dialog.addEventListener('cancel',e=>{e.preventDefault();dismissDialog(dialog)})
+ dialog.addEventListener('close',updateOverlay)
+}
+function persist(){
+ const restorable=tabs.filter(tab=>!(tab.releaseNotice&&tab.entries[tab.pos]==='meow://update'))
+ save('session',prefs.restore&&restorable.length?{tabs:restorable,index:Math.max(0,restorable.indexOf(t))}:null)
+}
 function fresh(u=home){return {entries:[u],pos:0,draft:'',pinned:false}}
 function create(u=home,obj=fresh(u)){if(tabs.length>=512){notify('Достигнут предел вкладок');return}tabs.push(obj);if(obj.pinned)tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));t=obj;draw();if(u===home&&innerWidth>760&&window===window.top)q.focus({preventScroll:true})}
 function remove(x){let i=tabs.indexOf(x);if(i<0)return;closed.unshift(x);closed.splice(12);tabs.splice(i,1);if(!tabs.length)return create();if(x===t)t=tabs[Math.min(i,tabs.length-1)];draw()}
@@ -243,10 +281,11 @@ function renderTabs(){
   const fresh=!tabNodes.has(x),n=tabNodes.get(x)||buildTab(x),u=x.entries[x.pos],b=n.firstElementChild
   n.classList.toggle('active',x===t);n.classList.toggle('pinned',!!x.pinned)
   n.setAttribute('aria-current',x===t?'page':'false')
-  const displayed=x.titleURL===u&&x.pageTitle?x.pageTitle:title(u)
-  if(n.url!==u||n.pin!==x.pinned||n.displayed!==displayed||n.cat!==catSrc()){
-   n.url=u;n.pin=x.pinned;n.displayed=displayed;n.cat=catSrc()
-   b.innerHTML=x.pinned?icon('pin'):u===home?'<img src="'+catSrc()+'" draggable="false" alt="">':icon(routes[route(u)]?.[1]||'globe')
+  const visualRoute=tabRoute(u),visualUrl=visualRoute==='settings'?'meow://settings':u
+  const displayed=visualRoute!=='settings'&&x.titleURL===u&&x.pageTitle?x.pageTitle:title(u)
+  if(n.url!==visualUrl||n.pin!==x.pinned||n.displayed!==displayed||n.cat!==catSrc()){
+   n.url=visualUrl;n.pin=x.pinned;n.displayed=displayed;n.cat=catSrc()
+   b.innerHTML=x.pinned?icon('pin'):u===home?'<img src="'+catSrc()+'" draggable="false" alt="">':icon(routes[visualRoute]?.[1]||'globe')
    el(b,'span','',displayed);b.title=displayed;b.setAttribute('aria-label',b.title)
   }
   n.classList.toggle('internal',u.startsWith('meow://'))
@@ -324,7 +363,8 @@ function draw(){
  a.value=displayAddress(u);updatePageIndicator(u);q.value=t.draft;star();$('back').disabled=!t.pos;$('forward').disabled=t.pos===t.entries.length-1
  document.title=title(u)+' · Meow';const useCat=!!desktop&&prefs.renderer==='catengine'&&catEnginePage(u)
  page.classList.toggle('guide-page',r==='guide')
- $('start').hidden=u!==home||useCat;page.hidden=u===home&&!useCat;page.replaceChildren();page.scrollTop=0
+ const oldShell=page.querySelector(':scope > .shell'),reuseSettings=oldShell&&r.startsWith('settings')&&routes[r]&&oldShell.dataset.settingsRoute!==r&&oldShell.dataset.locale===prefs.lang
+ $('start').hidden=u!==home||useCat;page.hidden=u===home&&!useCat;if(!reuseSettings)page.replaceChildren();page.scrollTop=0
  page.classList.toggle('remote',!!desktop&&(enginePage(u)||useCat))
  if(desktop){
    currentEpoch++;
@@ -336,9 +376,10 @@ function draw(){
    if(host(u))return
  }
  if(u===home){renderLinks();if(t.draft)suggest(q);return}
- if(r.startsWith('settings')&&routes[r])settings(r)
+ if(r.startsWith('settings')&&routes[r])settings(r,reuseSettings?oldShell:null)
  else if(['history','bookmarks'].includes(r))collection(r)
  else if(r==='about')aboutPage()
+ else if(r==='update')updatePage()
  else if(r==='guide')guidePage()
  else if(['engine','js'].includes(r)){
  const box=el(page,'div','message');box.innerHTML=icon('globe')
@@ -359,21 +400,62 @@ function filterField(parent){
  return el(wrap,'input','filter')
 }
 function aboutPage(){
- const shell=el(page,'div','about-page'),mark=el(shell,'img','about-logo')
+ const shell=el(page,'div','about-page'),identity=el(shell,'div','about-identity'),mark=el(identity,'img','about-logo')
  mark.src=catSrc();mark.alt='Meow'
- el(shell,'h1','','Meow Browser')
- el(shell,'p','about-build','v'+(desktop?.version||'0.14.0')+' · build '+(desktop?.build||14))
+ const name=el(identity,'div')
+ el(name,'h1','','Meow Browser')
+ el(name,'p','about-build','v'+(desktop?.version||'0.14.0')+' · build '+(desktop?.build||14))
  if(desktop){
-  button(shell,'Проверить обновления','reload',()=>checkForUpdates(false),'soft').disabled=!desktop.updateSupported
-  const status=el(shell,'small','about-update-status',updateStatusText||(!desktop.updateSupported?'Автообновление сейчас доступно только в Windows.':''))
-  status.hidden=!updateStatusText&&desktop.updateSupported
+  const card=el(shell,'div','about-update-card'),detail=el(card,'div','about-update-detail')
+  el(detail,'h2','','Обновления')
+  const status=el(detail,'p','about-update-status',updateStatusText||(!desktop.updateSupported?'Автообновление сейчас доступно только в Windows.':'Проверяйте наличие новых версий браузера.'))
+  status.id='about-update-status';status.setAttribute('role','status')
+  button(card,'Проверить обновления','reload',()=>checkForUpdates(false),'primary').disabled=!desktop.updateSupported
  }
- button(shell,'Руководство по стилю','',()=>visit('meow://guide'),'primary about-guide')
+ const links=el(shell,'div','about-links')
+ button(links,'Что нового','up',()=>visit('meow://update'),'soft')
+ button(links,'Руководство по стилю','about',()=>visit('meow://guide'),'soft about-guide')
+}
+const newsRequests=new Set(),newsResults=new Map()
+function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.14.0')+'.'+lang}
+function appendReleaseHighlights(target,html){
+ const template=document.createElement('template');template.innerHTML=html
+ const source=template.content.querySelector('main')
+ if(!source||source.dataset.version!==(desktop?.version||'0.14.0'))return false
+ const allowed=new Set(['SECTION','ARTICLE','H2','H3','H4','P','UL','OL','LI','STRONG','EM','CODE','PRE','BR'])
+ let count=0
+ function append(parent,node,depth){
+  if(++count>400||depth>12)return
+  if(node.nodeType===Node.TEXT_NODE){parent.append(document.createTextNode(node.textContent));return}
+  if(node.nodeType!==Node.ELEMENT_NODE||!allowed.has(node.tagName))return
+  const child=document.createElement(node.tagName.toLowerCase());parent.append(child)
+  for(const nested of node.childNodes)append(child,nested,depth+1)
+ }
+ for(const child of source.childNodes)append(target,child,0)
+ return !!target.querySelector('h2,h3,p,li')
+}
+function updatePage(){
+ const shell=el(page,'div','news-page'),hero=el(shell,'div','news-hero'),copy=el(hero,'div')
+ el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.14.0'))
+ el(copy,'h1','','Meow стал ещё лучше');el(copy,'p','','Вы используете последнюю установленную версию.')
+ button(copy,'Начать работу','home',()=>visit(home),'primary')
+ const mark=el(hero,'img','news-logo');mark.src=catSrc();mark.alt='Meow'
+ const content=el(shell,'div','news-content');content.id='release-highlights'
+ renderReleaseNews()
+}
+function renderReleaseNews(){
+ const content=$('release-highlights');if(!content)return
+ const key=newsKey(prefs.lang),cached=read(key,null),result=newsResults.get(key)||cached
+ content.replaceChildren()
+ if(result?.html&&appendReleaseHighlights(content,result.html))return
+ if(result||!desktop){content.replaceChildren();el(content,'p','news-card','Описание этого выпуска пока недоступно.');return}
+ el(content,'p','news-card','Загружаем новинки выпуска…')
+ if(!newsRequests.has(key)){newsRequests.add(key);nativeSend({cmd:'update-news',lang:prefs.lang})}
 }
 function setUpdateStatus(text){
  updateStatusText=text
  const status=$('about-update-status')
- if(status){status.textContent=tr(text);status.hidden=!text}
+ if(status)status.textContent=tr(text||'Проверяйте наличие новых версий браузера.')
 }
 function setUpdateDialog(status,action,actionVisible=true,disabled=false){
  $('update-status').textContent=tr(status)
@@ -382,14 +464,19 @@ function setUpdateDialog(status,action,actionVisible=true,disabled=false){
  button.hidden=!actionVisible
  button.disabled=disabled
 }
+function setUpdateProgress(percent){
+ const value=Math.max(0,Math.min(100,percent));$('update-progress-fill').style.width=value+'%';$('update-progress-track').setAttribute('aria-valuenow',String(Math.round(value)))
+}
+function setUpdateBadge(visible){$('update-badge').hidden=!visible}
 function showUpdateDialog(){
  hide()
  if($('modal').open||$('confirmation').open){updatePending=true;notify('Найдено обновление');return}
  const dialog=$('update-dialog')
- if(!dialog.open)dialog.showModal()
+ showDialog(dialog)
  requestAnimationFrame(updateOverlay)
 }
 function checkForUpdates(silent){
+ if(['downloading','installing','cancelling'].includes(updatePhase)){if(!silent)showUpdateDialog();return}
  updatePhase='checking'
  $('update-later').disabled=false
  setUpdateStatus('Проверка обновлений…')
@@ -397,7 +484,7 @@ function checkForUpdates(silent){
  $('update-version').textContent=''
  $('update-notes').hidden=true
  $('update-notes-label').hidden=true
- $('update-progress').hidden=true
+ $('update-progress-track').hidden=true
  $('update-progress-label').hidden=true
  setUpdateDialog('Проверка обновлений…','',false,true)
  if(!silent)showUpdateDialog()
@@ -410,11 +497,18 @@ function closeUpdateDialog(){
   nativeSend({cmd:'update-cancel'})
  }
  const dialog=$('update-dialog')
- if(dialog.open)dialog.close()
+ dismissDialog(dialog)
  updateOverlay()
 }
 function handleUpdateMessage(message){
  if(!message||typeof message.type!=='string')return
+ if(message.type==='news'&&['ru','en'].includes(message.lang)){
+  const key=newsKey(message.lang),result=typeof message.html==='string'&&message.html.length<=131072?{html:message.html}:{error:true}
+  newsRequests.delete(key);newsResults.set(key,result)
+  if(result.html)save(key,result)
+  if(message.lang===prefs.lang)renderReleaseNews()
+  return
+ }
  if(message.type==='checking'){
   updatePhase='checking'
   $('update-later').disabled=false
@@ -432,17 +526,19 @@ function handleUpdateMessage(message){
   notes.textContent=typeof message.notes==='string'?message.notes:''
   notes.hidden=!notes.textContent.trim()
   $('update-notes-label').hidden=notes.hidden
-  $('update-progress').hidden=true
+  $('update-progress-track').hidden=true
   $('update-progress-label').hidden=true
   const size=Number(message.size)
   const suffix=Number.isFinite(size)&&size>0?' · '+(size/1048576).toFixed(1)+' MB':''
   const status=tr('Найдено обновление')+(version?' · v'+version:'')+suffix
   setUpdateStatus(status)
   setUpdateDialog(status,'Скачать и установить',true)
-  showUpdateDialog()
+  setUpdateBadge(true)
+  if(!message.silent)showUpdateDialog()
   return
  }
  if(message.type==='up-to-date'){
+  setUpdateBadge(false)
   updatePhase='up-to-date'
   $('update-later').disabled=false
   setUpdateStatus('Обновлений нет. У вас последняя версия.')
@@ -450,7 +546,7 @@ function handleUpdateMessage(message){
   $('update-version').textContent=''
   $('update-notes').hidden=true
   $('update-notes-label').hidden=true
-  $('update-progress').hidden=true
+  $('update-progress-track').hidden=true
   $('update-progress-label').hidden=true
   setUpdateDialog('Обновлений нет. У вас последняя версия.','',false)
   if(!message.silent)showUpdateDialog()
@@ -460,8 +556,8 @@ function handleUpdateMessage(message){
   updatePhase='downloading'
   $('update-later').disabled=false
   $('update-title').textContent=tr('Загрузка обновления…')
-  $('update-progress').value=0
-  $('update-progress').hidden=false
+  setUpdateProgress(0)
+  $('update-progress-track').hidden=false
   $('update-progress-label').hidden=false
   $('update-progress-label').textContent='0%'
   setUpdateDialog('Загрузка обновления…','',false)
@@ -471,11 +567,12 @@ function handleUpdateMessage(message){
  if(message.type==='progress'){
   const total=Number(message.total),downloaded=Number(message.downloaded)
   const percent=total>0?Math.min(100,downloaded/total*100):0
-  $('update-progress').value=percent
+  setUpdateProgress(percent)
   $('update-progress-label').textContent=percent.toFixed(0)+'% · '+(downloaded/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MB'
   return
  }
  if(message.type==='installing'){
+  setUpdateBadge(false)
   updatePhase='installing'
   $('update-later').disabled=true
   setUpdateDialog('Установка обновления. Meow Browser перезапустится.','',false,true)
@@ -483,8 +580,10 @@ function handleUpdateMessage(message){
   return
  }
  if(message.type==='canceled'){
-  updatePhase='idle'
+  updatePhase='available'
   setUpdateStatus('Загрузка обновления отменена.')
+  setUpdateDialog('Загрузка обновления отменена.','Скачать и установить')
+  $('update-progress-track').hidden=true;$('update-progress-label').hidden=true
   return
  }
  if(message.type==='error'){
@@ -494,14 +593,15 @@ function handleUpdateMessage(message){
   setUpdateStatus(error)
   $('update-title').textContent=tr('Обновление Meow Browser')
   $('update-version').textContent=''
-  $('update-progress').hidden=true
+  $('update-progress-track').hidden=true
   $('update-progress-label').hidden=true
   $('update-notes').hidden=true
   $('update-notes-label').hidden=true
-  setUpdateDialog(error,'Проверить ещё раз',!message.silent)
+  setUpdateDialog(error,'Проверить ещё раз',true)
   if(!message.silent)showUpdateDialog()
  }
 }
+$('update-badge').onclick=()=>showUpdateDialog()
 $('update-action').onclick=()=>{if(updatePhase==='error'){checkForUpdates(false);return}if(updatePhase==='available'){updatePhase='downloading';setUpdateDialog('Загрузка обновления…','',false);nativeSend({cmd:'update-install'})}}
 $('update-later').onclick=closeUpdateDialog
 $('update-dialog').addEventListener('cancel',event=>{event.preventDefault();closeUpdateDialog()})
@@ -522,17 +622,23 @@ function guidePage(){
  frame.src=url.href
  frame.title=tr('Руководство по стилю')
 }
-function settings(r){
- let shell=el(page,'div','shell'),rail=el(shell,'div','rail'),body=el(shell,'div','body')
- let brand=el(rail,'div','rail-brand'),mark=el(brand,'img');mark.src=catSrc();mark.alt='';el(brand,'span','','Meow')
- for(let key of ['settings','settings/appearance','settings/search','settings/engine','settings/privacy','about']){
- let [name,i]=routes[key],item=button(rail,key==='settings'?'Основные':name,i,()=>visit('meow://'+key),key===r?'chosen':'')
- if(key===r)item.setAttribute('aria-current','page')
- if(key==='settings'){
-  const logo=document.createElement('img');logo.src=catSrc();logo.alt='';logo.className='rail-icon'
-  item.querySelector('svg')?.replaceWith(logo)
+function settings(r,existing=null){
+ const shell=existing||el(page,'div','shell'),rail=existing?.querySelector('.rail')||el(shell,'div','rail')
+ if(!existing){
+  const brand=el(rail,'div','rail-brand'),mark=el(brand,'img');mark.src=catSrc();mark.alt='';el(brand,'span','','Meow')
+  for(const key of ['settings','settings/appearance','settings/search','settings/engine','settings/privacy','about']){
+   const [name,i]=routes[key],item=button(rail,key==='settings'?'Основные':name,i,()=>visit('meow://'+key));item.dataset.route=key
+   if(key==='settings'){
+    const logo=document.createElement('img');logo.src=catSrc();logo.alt='';logo.className='rail-icon';item.querySelector('svg')?.replaceWith(logo)
+   }
+  }
  }
+ shell.dataset.settingsRoute=r;shell.dataset.locale=prefs.lang
+ for(const item of rail.querySelectorAll('button[data-route]')){
+  const selected=item.dataset.route===r;item.classList.toggle('chosen',selected)
+  if(selected)item.setAttribute('aria-current','page');else item.removeAttribute('aria-current')
  }
+ shell.querySelector(':scope > .body')?.remove();const body=el(shell,'div','body')
  el(body,'h1','',r==='settings'?'Основные':routes[r][0])
  const filter=filterField(body);filter.placeholder=tr('Найти настройку');filter.setAttribute('aria-label',filter.placeholder)
  let rows=[
@@ -555,8 +661,9 @@ function settings(r){
  function show(){
  group.replaceChildren()
  for(let [key,k,name,desc,values] of rows){
- if((k==='pet'&&themeCode()!=='furry')||(filter.value?!((tr(name)+' '+tr(desc)).toLowerCase().includes(filter.value.toLowerCase())):key!==r))continue
+ if(filter.value?!((tr(name)+' '+tr(desc)).toLowerCase().includes(filter.value.toLowerCase())):key!==r)continue
  let row=el(group,'div','setting'),txt=el(row,'div');el(txt,'strong','',name);el(txt,'small','',desc)
+ row.dataset.setting=k;row.hidden=k==='pet'&&themeCode()!=='furry'
  let control
  if(values){
   control=el(row,'select')
@@ -579,8 +686,8 @@ function settings(r){
    draw();return
   }
   if(k==='cat'){draw();return}
-   if(k==='pet'){apply();if(r==='settings/appearance')settings(r);return}
-   if(k==='theme'){syncTheme();apply();if(r==='settings/appearance')settings(r);return}
+   if(k==='pet'){apply();control.setAttribute('aria-checked',String(value));return}
+   if(k==='theme'){syncTheme();apply();const pet=group.querySelector('[data-setting="pet"]');if(pet)pet.hidden=themeCode()!=='furry';return}
   if(k==='renderer'){
    draw()
    if(value==='catengine')notify('Экспериментальный движок может отображать сайты неполно')
@@ -589,7 +696,7 @@ function settings(r){
   apply();if(!values)control.setAttribute('aria-checked',value)
  }
  }
- if(!group.children.length)el(group,'p','empty','Ничего не найдено')
+ if(!group.querySelector(':scope > :not([hidden])'))el(group,'p','empty','Ничего не найдено')
  }
  filter.oninput=show;show()
  if(r==='settings'){for(let k of ['bookmarks','history'])button(body,routes[k][0],routes[k][1],()=>visit('meow://'+k),'jump')}
@@ -597,10 +704,10 @@ function settings(r){
  if(r==='settings/privacy')el(body,'p','note','Очистка журнала Meow не удаляет историю внешнего браузера. При включённом восстановлении сессии адреса вкладок и черновики сохраняются отдельно.')
 }
 function confirmAction(title,description,action,callback){
- hide();const dialog=$('confirmation');$('confirm-title').textContent=tr(title);$('confirm-text').textContent=tr(description);$('confirm-action').textContent=tr(action);dialog.showModal();$('confirm-cancel').focus()
- $('confirm').onsubmit=e=>{e.preventDefault();dialog.close();callback()}
+ hide();const dialog=$('confirmation');$('confirm-title').textContent=tr(title);$('confirm-text').textContent=tr(description);$('confirm-action').textContent=tr(action);showDialog(dialog);$('confirm-cancel').focus()
+ $('confirm').onsubmit=e=>{e.preventDefault();dismissDialog(dialog,callback)}
 }
-$('confirm-cancel').onclick=()=>$('confirmation').close()
+$('confirm-cancel').onclick=()=>dismissDialog($('confirmation'))
 function clearLog(){historyLog=[];save('history',[]);notify('История Meow очищена')}
 function collection(r){
  let saved=r==='bookmarks',body=el(page,'div','body collection '+r),top=el(body,'div','top')
@@ -621,13 +728,13 @@ function collection(r){
  f.oninput=show;show()
 }
 function edit(data,x){
- hide();$('heading').textContent=tr(x?'Изменить':'Добавить')+' '+tr(data===links?'ссылку':'закладку');$('label').value=x?.name||'';$('url').value=x?.url||'';$('error').textContent='';$('modal').showModal()
+ hide();$('heading').textContent=tr(x?'Изменить':'Добавить')+' '+tr(data===links?'ссылку':'закладку');$('label').value=x?.name||'';$('url').value=x?.url||'';$('error').textContent='';showDialog($('modal'))
  $('edit').onsubmit=e=>{e.preventDefault();let u=parse($('url').value,false),name=$('label').value.trim()
  if(!name||!u||u.startsWith('meow:')&&!routes[route(u)])return $('error').textContent=tr('Укажите название и корректный адрес')
  if(data.some(i=>i!==x&&parse(i.url,false)===u))return $('error').textContent=tr('Такой адрес уже есть')
- if(x)Object.assign(x,{url:u,name});else data.push({url:u,name});save(data===links?'links':'marks',data);$('modal').close();draw()}
+ if(x)Object.assign(x,{url:u,name});else data.push({url:u,name});save(data===links?'links':'marks',data);dismissDialog($('modal'),draw)}
 }
-$('cancel').onclick=()=>$('modal').close()
+$('cancel').onclick=()=>dismissDialog($('modal'))
 function renderLinks(){
  let box=$('links');box.replaceChildren()
  const brands={'google.com':'<b class="google">G</b>','youtube.com':'<b class="youtube">▶</b>','github.com':'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1a11 11 0 0 0-3.5 21.4c.55.1.75-.24.75-.53v-2.1c-3.06.67-3.7-1.3-3.7-1.3-.5-1.26-1.22-1.6-1.22-1.6-1-.68.08-.67.08-.67 1.1.08 1.68 1.14 1.68 1.14.98 1.68 2.57 1.2 3.2.92.1-.71.38-1.2.7-1.47-2.45-.28-5.02-1.22-5.02-5.44 0-1.2.43-2.18 1.14-2.95-.12-.28-.5-1.4.11-2.91 0 0 .93-.3 3.03 1.13a10.6 10.6 0 0 1 5.5 0c2.1-1.43 3.02-1.13 3.02-1.13.61 1.51.23 2.63.12 2.91.71.77 1.14 1.75 1.14 2.95 0 4.23-2.58 5.16-5.03 5.43.4.34.75 1 .75 2.04v3.05c0 .3.2.64.76.53A11 11 0 0 0 12 1"/></svg>','ru.wikipedia.org':'<b class="wiki">W</b>'}
@@ -776,20 +883,67 @@ function engineEvent(e,kind,extra={}){
  const y=Number.isFinite(e.clientY)?(e.clientY-rect.top)*surface.node.height/Math.max(1,rect.height):0
  return {epoch:currentEpoch,kind,x,y,ctrl:!!e.ctrlKey,shift:!!e.shiftKey,alt:!!e.altKey,...extra}
 }
-function closeEngineMedia(){if(engineMediaDialog?.open)engineMediaDialog.close()}
-function playEngineMedia(url,video){
- let source;try{source=new URL(url)}catch{return}
- if(!['https:','http:'].includes(source.protocol)||source.username||source.password)return
+function closeEngineMedia(){if(engineMediaDialog?.open)dismissDialog(engineMediaDialog)}
+function mediaDialog(video,onClose=()=>{}){
  closeEngineMedia()
  const dialog=document.createElement('dialog');dialog.className='engine-media-dialog'
  const player=document.createElement(video?'video':'audio')
- player.controls=true;player.preload='metadata';player.src=source.href;player.setAttribute('referrerpolicy','no-referrer')
+ player.controls=true;player.preload='metadata';player.setAttribute('referrerpolicy','no-referrer')
  const footer=document.createElement('footer'),close=document.createElement('button');close.textContent=tr('Закрыть')
- close.onclick=()=>dialog.close();footer.appendChild(close);dialog.append(player,footer);document.body.appendChild(dialog)
- dialog.addEventListener('close',()=>{player.pause();player.removeAttribute('src');player.load();dialog.remove();if(engineMediaDialog===dialog)engineMediaDialog=null})
- engineMediaDialog=dialog;dialog.showModal();player.play().catch(()=>{})
+ close.onclick=()=>dismissDialog(dialog);footer.appendChild(close);dialog.append(player,footer);document.body.appendChild(dialog)
+ dialog.addEventListener('cancel',e=>{e.preventDefault();dismissDialog(dialog)})
+ dialog.addEventListener('close',()=>{player.pause();player.removeAttribute('src');player.load();onClose();dialog.remove();if(engineMediaDialog===dialog)engineMediaDialog=null})
+ engineMediaDialog=dialog;showDialog(dialog);return {dialog,player}
+}
+function playEngineMedia(url,video){
+ let source;try{source=new URL(url)}catch{return}
+ if(!['https:','http:'].includes(source.protocol)||source.username||source.password)return
+ const {player}=mediaDialog(video);player.src=source.href;player.play().catch(()=>{})
+}
+function playEngineStream(msg){
+ if(typeof MediaSource!=='function')return
+ const source=new MediaSource(),url=URL.createObjectURL(source),tracks=new Map()
+ const stream={id:msg.source,epoch:msg.epoch,source,tracks,ended:false,closed:false}
+ const {player,dialog}=mediaDialog(msg.video===true,()=>{
+  stream.closed=true;URL.revokeObjectURL(url)
+  if(engineMediaStream===stream){engineMediaStream=null;desktop.input({epoch:stream.epoch,kind:'media-close'})}
+ })
+ engineMediaStream=stream;stream.player=player;stream.dialog=dialog
+ source.addEventListener('sourceopen',()=>pumpMediaStream(stream));player.src=url;player.play().catch(()=>{})
+}
+function mediaStreamError(stream,error){
+ if(stream.closed)return
+ let message=stream.dialog.querySelector('.engine-media-error')
+ if(!message){message=document.createElement('p');message.className='engine-media-error';stream.dialog.prepend(message)}
+ message.textContent=String(error?.message||error||'Media decoding error')
+}
+function pumpMediaStream(stream){
+ if(stream.closed||stream.source.readyState!=='open')return
+ try{
+  for(const track of stream.tracks.values()){
+   if(!track.buffer){
+    if(!MediaSource.isTypeSupported(track.mime))throw Error('Unsupported media format: '+track.mime)
+    track.buffer=stream.source.addSourceBuffer(track.mime)
+    track.buffer.addEventListener('updateend',()=>pumpMediaStream(stream))
+    track.buffer.addEventListener('error',()=>mediaStreamError(stream,'Media decoder rejected a fragment'))
+   }
+   if(!track.buffer.updating&&track.queue.length)track.buffer.appendBuffer(track.queue.shift())
+  }
+  if(stream.ended&&stream.tracks.size&&[...stream.tracks.values()].every(track=>track.buffer&&!track.buffer.updating&&!track.queue.length))stream.source.endOfStream()
+ }catch(error){mediaStreamError(stream,error)}
+}
+function appendEngineStream(msg){
+ const stream=engineMediaStream
+ if(!stream||stream.closed||stream.id!==msg.source||stream.epoch!==msg.epoch)return
+ if(msg.type==='media_stream_end'){stream.ended=true;pumpMediaStream(stream);return}
+ if(typeof msg.data!=='string'||msg.data.length>350000||typeof msg.mime!=='string')return
+ let track=stream.tracks.get(msg.track)
+ if(!track){if(stream.tracks.size>=4)return;track={mime:msg.mime,queue:[],buffer:null};stream.tracks.set(msg.track,track)}
+ try{track.queue.push(Uint8Array.from(atob(msg.data),c=>c.charCodeAt(0)));pumpMediaStream(stream)}catch(error){mediaStreamError(stream,error)}
 }
 function handleEngineMessage(msg){
+ if(msg.type==='media_stream_begin'&&msg.epoch===currentEpoch&&msg.id===tabId(t)){playEngineStream(msg);return}
+ if((msg.type==='media_stream_chunk'||msg.type==='media_stream_end')&&msg.epoch===currentEpoch&&msg.id===tabId(t)){appendEngineStream(msg);return}
  if(msg.type==='media'&&msg.epoch===currentEpoch&&msg.id===tabId(t)&&typeof msg.url==='string'){playEngineMedia(msg.url,msg.video===true);return}
  if(msg.type==='clipboard'&&msg.epoch===currentEpoch&&typeof msg.text==='string'){navigator.clipboard.writeText(msg.text).catch(()=>{});return}
  if(msg.type==='loading'){
@@ -957,11 +1111,13 @@ const startUrl=preview?home:window.meowStartUrl||home
 const session=!preview&&prefs.restore&&read('session',null)
 if(session?.tabs?.length){tabs.push(...session.tabs);t=tabs[session.index]||tabs[0];draw()}else create(startUrl)
 if(desktop){
- if(desktop.updateComplete)notify('Браузер обновлён',10000)
+ if(desktop.updateComplete&&read('seenUpdateVersion','')!==desktop.version){
+  create('meow://update',{...fresh('meow://update'),releaseNotice:true});save('seenUpdateVersion',desktop.version)
+ }
  if(desktop.updateFailed)notify('Не удалось обновить браузер. Предыдущая версия восстановлена.',10000)
  if(desktop.updateSupported){
-  const lastCheck=read('updateCheckAt',0)
-  if(Date.now()-Number(lastCheck)>86400000){save('updateCheckAt',Date.now());nativeSend({cmd:'update-check',silent:true})}
+  nativeSend({cmd:'update-check',silent:true})
+  setInterval(()=>{if(['idle','up-to-date','error'].includes(updatePhase))nativeSend({cmd:'update-check',silent:true})},60*60*1000)
  }
  syncTheme()
  nativeSend({cmd:'ready'})

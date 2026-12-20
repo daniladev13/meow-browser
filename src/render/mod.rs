@@ -72,6 +72,8 @@ pub struct SubmitButton {
     pub key: String,
     pub value: String,
     pub label: String,
+    pub style: Style,
+    pub icon_only:bool,
 }
 #[derive(Debug, Clone)]
 pub struct Field {
@@ -106,6 +108,7 @@ impl Block {
 pub struct Page {
     pub scripts_blocked: bool,
     pub media_csp: Vec<String>,
+    pub media_assets:std::sync::Arc<crate::javascript::media::MediaStore>,
     pub style_input: Option<std::sync::Arc<layout::StyleInput>>,
     pub viewport: crate::css::Viewport,
     /// Canvas background inherited from the root element (CSS paints it across the viewport).

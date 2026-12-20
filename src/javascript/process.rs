@@ -144,6 +144,7 @@ impl Job {
         let mut queued_network: Option<Vec<u8>> = None;
         let mut network_requests = 0usize;
         let mut network_bytes = 0usize;
+        let mut media_store=std::sync::Arc::new(super::media::MediaStore::default());
         let mut timer: Option<Instant> = None;
         let initial_timeout = if super::remote(&self.url) {
             Duration::from_secs(12)
@@ -162,6 +163,7 @@ impl Job {
             html: self.source.html.clone(),
             base_url: if self.source.base_url.is_empty() { self.url.clone() } else { self.source.base_url.clone() },
             scripts: self.source.scripts.clone(),
+            modules:self.source.modules.clone(),
             styles: {
                 const LIMIT: usize = 512 * 1024;
                 let mut total = 0usize;
@@ -331,9 +333,15 @@ impl Job {
                         }
                         queued_network = Some(body);
                     }
-                    let page = layout::from_dom(&self.url, &snapshot.root, |key| {
+                    if !snapshot.media_ops.is_empty(){
+                        if let Err(message)=std::sync::Arc::make_mut(&mut media_store).apply(std::mem::take(&mut snapshot.media_ops)){
+                            if snapshot.logs.len()<32{snapshot.logs.push(format!("Media: {message}"));}
+                        }
+                    }
+                    let mut page = layout::from_dom(&self.url, &snapshot.root, |key| {
                         self.source.styles.get(key).cloned()
                     });
+                    page.media_assets=media_store.clone();
                     if !publish(Ok(Frame {
                         completes_action: command != TICK,
                         page,

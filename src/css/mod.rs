@@ -94,6 +94,10 @@ pub struct Style {
     pub margin: f32,
     pub width: Option<f32>,
     pub radius: f32,
+    pub shadow: egui::epaint::Shadow,
+    pub appearance_none: bool,
+    pub author_border: bool,
+    pub author_background: bool,
     pub link: Option<std::sync::Arc<str>>,
     pub columns: usize,
     pub gap: f32,
@@ -151,12 +155,17 @@ impl Style {
             margin: 0.,
             width: None,
             radius: 0.,
+            shadow: egui::epaint::Shadow::NONE,
+            appearance_none:false,
+            author_border:false,
+            author_background:false,
             ..self.clone()
         }
     }
 }
 #[derive(Debug)]
 struct Rule {
+    text:String,
     selector: servo_selectors::Compiled,
     priority: (u16,u16,u16),
     props: Vec<(String,String,bool)>,
@@ -222,14 +231,82 @@ fn resolve_vars(value:&str,vars:&HashMap<String,String>,depth:u8)->Option<String
 }
 impl Rule {
     fn new(selector:&str,props:&[(String,String,bool)])->Option<Self>{
+        let text=selector.to_owned();
         let selector=servo_selectors::Compiled::new(selector)?;
         let priority=selector.specificity;
-        Some(Self{selector,priority,props:props.to_vec()})
+        Some(Self{text,selector,priority,props:props.to_vec()})
     }
     #[cfg(test)]
     fn matches(&self,el:&Element,anc:&[&Element])->bool{
         self.selector.matches(el,anc,&std::cell::Cell::new(4096))
     }
+}
+/// CSSOM shares CatEngine's Servo parser, rule nesting and selector
+/// specificity instead of reparsing CSS independently in JavaScript.
+/// Scope styles originating inside a serialized shadow root to its host.
+pub(crate) fn scope_shadow_styles(source:&str,id:&str)->String{
+    if id.is_empty()||id.len()>20||!id.bytes().all(|b|b.is_ascii_digit()){return String::new()}
+    let scope=format!("[data-meow-shadow-host=\"{id}\"]");
+    fn scope_items(source:&str,scope:&str,depth:usize)->String{
+        if depth>8{return String::new()}
+        let mut result=String::new();
+        for item in syntax::stylesheet(source){
+            match item{
+                syntax::Item::Style{selector,body}=>{
+                    let selectors:Vec<_>=split_top(&selector,',').into_iter().map(str::trim).filter_map(|selector|{
+                        if selector.starts_with(":host-context")||selector.contains("::slotted"){return None}
+                        if let Some(rest)=selector.strip_prefix(":host("){
+                            let (condition,tail)=rest.split_once(')')?;
+                            return Some(format!("{scope}{condition}{tail}"))
+                        }
+                        if let Some(rest)=selector.strip_prefix(":host"){return Some(format!("{scope}{rest}"))}
+                        Some(format!(":where({scope}) {selector}"))
+                    }).collect();
+                    if !selectors.is_empty(){result.push_str(&format!("{}{{{body}}}",selectors.join(",")));}
+                }
+                syntax::Item::At{name,prelude,body:Some(body)} if matches!(name.as_str(),"media"|"supports"|"layer"|"container")=>{
+                    let nested=scope_items(&body,scope,depth+1);
+                    result.push_str(&format!("@{name} {prelude}{{{nested}}}"));
+                }
+                _=>{}
+            }
+        }
+        result
+    }
+    scope_items(source,&scope,0)
+}
+/// Servo selector matching for complex DOM queries. The worker supplies a
+/// bounded snapshot and receives preorder indices, not host object handles.
+pub(crate) fn web_query(source:&str,selector:&str)->Option<Vec<usize>>{
+    if source.len()>2*1024*1024||selector.len()>512{return None}
+    let root:crate::html::Element=serde_json::from_str(source).ok()?;
+    let compiled=servo_selectors::Compiled::new(selector)?;
+    let mut result=Vec::new();
+    let mut index=0usize;
+    let mut budget=2_000_000usize;
+    fn walk<'a>(el:&'a Element,anc:&mut Vec<&'a Element>,compiled:&servo_selectors::Compiled,index:&mut usize,budget:&mut usize,result:&mut Vec<usize>){
+        let current=*index;*index+=1;
+        if *budget==0||current>=30_000{return}
+        let limit=(*budget).min(4096);
+        let available=std::cell::Cell::new(limit);
+        if compiled.matches(el,anc,&available){result.push(current);}
+        *budget=budget.saturating_sub(limit-available.get());
+        anc.push(el);
+        for node in &el.children{if let crate::html::Node::Element(child)=node{walk(child,anc,compiled,index,budget,result)}}
+        anc.pop();
+    }
+    walk(&root,&mut Vec::new(),&compiled,&mut index,&mut budget,&mut result);
+    Some(result)
+}
+pub(crate) fn web_declarations(source:&str)->String{
+    if source.len()>128*1024{return "[]".into()}
+    serde_json::to_string(&syntax::declarations(source)).unwrap_or_else(|_|"[]".into())
+}
+pub(crate) fn web_rules(source:&str,base:&str,viewport:Viewport)->String{
+    if source.len()>2*1024*1024{return "[]".into()}
+    let mut sheet=Sheet::for_viewport(viewport);
+    sheet.add_from(source,base);
+    serde_json::to_string(&sheet.rules.iter().map(|rule|(&rule.text,&rule.props,rule.priority)).collect::<Vec<_>>()).unwrap_or_else(|_|"[]".into())
 }
 impl Sheet {
     pub fn for_viewport(viewport:Viewport)->Self{Self{viewport,..Default::default()}}
@@ -415,6 +492,21 @@ impl Sheet {
         let description=background::parse(get("background"),background_property("background-image"),background_property("background-size"),background_property("background-position"),background_property("background-repeat"),background_property("background-attachment"),current,font,root,self.viewport);
         s.bg=background_property("background-color").and_then(|value|if value=="currentcolor"{Some(current)}else{color(value)}).or(description.color).or(s.bg);
         s.backgrounds=description.layers;
+        s.author_background=best.keys().any(|key|matches!(key.as_str(),"background"|"background-color"|"background-image"));
+        s.appearance_none=get("appearance").or_else(||get("-webkit-appearance")).is_some_and(|v|v=="none");
+        s.author_border=best.keys().any(|key|key=="border"||key.starts_with("border-")&&!key.starts_with("border-radius"));
+        if let Some(value)=get("box-shadow"){
+            for shadow in split_top(value,',').into_iter().take(4){
+                let tokens=css_words(shadow);
+                if tokens.contains(&"inset"){continue}
+                let lengths:Vec<_>=tokens.iter().filter_map(|part|parse(part).filter(|v|v.fraction==0.).map(|v|v.px)).collect();
+                if lengths.len()>=2{
+                    let c=tokens.iter().find_map(|part|color(part)).unwrap_or(current);
+                    s.shadow=egui::epaint::Shadow{offset:[lengths[0].clamp(-127.,127.) as i8,lengths[1].clamp(-127.,127.) as i8],blur:lengths.get(2).copied().unwrap_or(0.).clamp(0.,255.) as u8,spread:lengths.get(3).copied().unwrap_or(0.).clamp(0.,255.) as u8,color:c};
+                    break;
+                }
+            }
+        }
         match get("display") {
             Some("none") => s.hidden = true,
             Some("flex" | "inline-flex") => { s.display = DisplayMode::Flex; s.block = Some(true); }
@@ -578,6 +670,14 @@ impl Sheet {
                 }
             }
             if let Some(value)=width_value{s.border_width[i]=value;}
+            let side_style=format!("{side_name}-style");
+            for key in ["border-style",side_style.as_str()]{
+                if let Some((score,_))=best.get(key)&&width_score.is_none_or(|old|*score>=old){
+                    let values=css_words(get(key).unwrap_or(""));
+                    let value=if key=="border-style"{match values.as_slice(){[a]=>*a,[a,b]=>[*a,*b,*a,*b][i],[a,b,c]=>[*a,*b,*c,*b][i],[a,b,c,d]=>[*a,*b,*c,*d][i],_=>""}}else{values.first().copied().unwrap_or("")};
+                    if matches!(value,"none"|"hidden"){s.border_width[i]=0.;}
+                }
+            }
             let mut color_score=None;
             let mut color_value=None;
             for key in ["border",side_name.as_str(),"border-color",side_color.as_str()] {

@@ -35,6 +35,12 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
 - Cat choice: Menu → Appearance → Cats switches the browser cat between the
   default orange cat (`meow.png`) and the dark cat (`meow2.png`). The window and
   installer icon are not affected.
+- The Furry theme includes an optional movable pet. Menus and dialogs have
+  restrained motion, while Settings sections switch instantly under a stable tab title.
+- Windows updates are verified against GitHub release metadata. A toolbar badge
+  signals availability, and `meow://update` displays localized release highlights
+  once after a successful installation. The current version's highlights are
+  also available offline.
 - Website compatibility: the injected script never leaves Meow globals or
   `data-theme`/`data-lang` attributes on websites; blocked tracker scripts still
   fire `load` and leave harmless `dataLayer`/`gtag`/`ga`/`fbq` stubs so site
@@ -58,10 +64,11 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
   interface.
 - CatEngine is still a compatibility-focused, incomplete browser engine, not a
   drop-in Chromium/WebKit replacement. It supports bounded classic scripts, DOM
-  mutation observation, same-origin GET `fetch`/XHR, a partial CSS cascade and
-  native layout. ES modules, CORS/cross-origin fetch, POST, cookies, service
-  workers, many Web APIs and advanced layout remain unsupported; pages that rely
-  on them may still render incorrectly.
+  mutation observation, ES modules and import maps, Fetch and XHR with bounded
+  binary bodies, same-origin cookies, CORS preflight, custom elements, and a
+  partial CSS cascade, CSSOM and native layout. MediaSource has a bounded segment
+  pipeline to platform media playback. Full Shadow DOM, advanced layout, live
+  streaming, service workers, DRM and full session parity still need work.
 - The system WebView remains available as the other renderer and is still used
   for the browser chrome. Selecting CatEngine does not transfer website content
   to that WebView as a fallback.

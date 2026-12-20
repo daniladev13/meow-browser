@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -77,7 +78,8 @@ internal static class MeowBrowserSetup
             "MeowEngine.exe",
             "MeowJsWorker.exe",
             "MeowBrowser.ico",
-            "License.txt"
+            "License.txt",
+            "ThirdPartyNotices.txt"
         };
 
         if (!String.Equals(Path.GetFileName(browserPath), "MeowBrowser.exe",
@@ -304,6 +306,10 @@ internal sealed class InstallerOptions
 
 internal static class InstallerResources
 {
+    internal static string Version
+    {
+        get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(3); }
+    }
     internal static string Text(bool russian, string english, string russianText)
     {
         return russian ? russianText : english;
@@ -331,6 +337,69 @@ internal static class InstallerResources
     }
 }
 
+internal static class InstallerShapes
+{
+    internal static GraphicsPath Rounded(Rectangle bounds, int radius)
+    {
+        GraphicsPath path = new GraphicsPath();
+        int diameter = Math.Max(1, Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height)));
+        path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+}
+
+internal sealed class RoundedInstallerButton : Button
+{
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (Width < 2 || Height < 2) return;
+        using (GraphicsPath shape = InstallerShapes.Rounded(ClientRectangle, Height / 2))
+        {
+            Region previous = Region;
+            Region = new Region(shape);
+            if (previous != null) previous.Dispose();
+        }
+    }
+}
+
+internal sealed class MeowProgress : Control
+{
+    private int value;
+    internal int Value
+    {
+        get { return value; }
+        set { this.value = Math.Max(0, Math.Min(100, value)); AccessibleDescription = this.value + "%"; Invalidate(); }
+    }
+
+    internal MeowProgress()
+    {
+        DoubleBuffered = true;
+        AccessibleRole = AccessibleRole.ProgressBar;
+        AccessibleName = "Installation progress";
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (Width < 2 || Height < 2) return;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (GraphicsPath track = InstallerShapes.Rounded(ClientRectangle, Height / 2))
+        using (SolidBrush neutral = new SolidBrush(Color.FromArgb(239, 232, 225)))
+        using (SolidBrush accent = new SolidBrush(Color.FromArgb(245, 138, 57)))
+        {
+            e.Graphics.FillPath(neutral, track);
+            e.Graphics.SetClip(track);
+            e.Graphics.FillRectangle(accent, 0, 0, Width * value / 100, Height);
+            e.Graphics.ResetClip();
+        }
+    }
+}
+
 internal abstract class WizardForm : Form
 {
     protected bool Russian;
@@ -338,13 +407,14 @@ internal abstract class WizardForm : Form
     protected Label HeaderSubtitle;
     protected static readonly Color Ink = Color.FromArgb(32, 33, 36);
     protected static readonly Color Muted = Color.FromArgb(95, 99, 104);
-    protected static readonly Color Blue = Color.FromArgb(26, 115, 232);
-    protected static readonly Color Border = Color.FromArgb(218, 220, 224);
+    protected static readonly Color Accent = Color.FromArgb(245, 138, 57);
+    protected static readonly Color Soft = Color.FromArgb(248, 242, 236);
+    protected static readonly Color Border = Color.FromArgb(233, 224, 215);
 
     protected WizardForm(bool russian, int width, int height)
     {
         Russian = russian;
-        Text = "Meow Browser Setup";
+        Text = InstallerResources.Text(russian, "Meow Browser Setup", "Установка Meow Browser");
         ClientSize = new Size(width, height);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -372,19 +442,20 @@ internal abstract class WizardForm : Form
 
     protected Button Button(string text, int x, int y, int width, int height, bool primary)
     {
-        Button button = new Button
+        Button button = new RoundedInstallerButton
         {
             Text = text,
             Location = new Point(x, y),
             Size = new Size(width, height),
             FlatStyle = FlatStyle.Flat,
-            BackColor = primary ? Blue : Color.White,
-            ForeColor = primary ? Color.White : Ink,
+            BackColor = primary ? Accent : Soft,
+            ForeColor = Ink,
             UseVisualStyleBackColor = false,
             Font = new Font("Segoe UI Semibold", 9F)
         };
-        button.FlatAppearance.BorderSize = primary ? 0 : 1;
-        button.FlatAppearance.BorderColor = Border;
+        button.FlatAppearance.BorderSize = 0;
+        button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(255, 160, 87) : Color.FromArgb(239, 229, 219);
+        button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(228, 119, 40) : Color.FromArgb(230, 218, 207);
         return button;
     }
 
@@ -406,12 +477,14 @@ internal abstract class WizardForm : Form
         {
             Location = new Point(0, 0),
             Size = new Size(formWidth, 142),
-            BackColor = Color.FromArgb(250, 251, 252)
+            BackColor = Color.FromArgb(255, 247, 239)
         };
-        header.Controls.Add(Logo(38, 34, 56, 70));
-        HeaderTitle = Label(title, 112, 43, formWidth - 150, 34, 21F,
-            Ink, FontStyle.Regular, ContentAlignment.MiddleLeft);
-        HeaderSubtitle = Label(subtitle, 114, 81, formWidth - 155, 28, 9.5F,
+        header.Controls.Add(Logo(formWidth - 116, 18, 80, 104));
+        header.Controls.Add(Label("MEOW BROWSER  ·  v" + InstallerResources.Version, 38, 20, formWidth - 160, 20, 9F,
+            Color.FromArgb(156, 77, 25), FontStyle.Bold, ContentAlignment.MiddleLeft));
+        HeaderTitle = Label(title, 36, 43, formWidth - 153, 39, 21F,
+            Ink, FontStyle.Bold, ContentAlignment.MiddleLeft);
+        HeaderSubtitle = Label(subtitle, 39, 86, formWidth - 166, 38, 10F,
             Muted, FontStyle.Regular, ContentAlignment.MiddleLeft);
         header.Controls.Add(HeaderTitle);
         header.Controls.Add(HeaderSubtitle);
@@ -432,6 +505,7 @@ internal sealed class WelcomeForm : WizardForm
     private readonly Label pathLabel;
     private readonly Label heading;
     private readonly Label subtitle;
+    private readonly Label step;
     private readonly TextBox pathBox = new TextBox();
     private readonly CheckBox desktop = new CheckBox();
     private readonly Button browseButton;
@@ -442,7 +516,7 @@ internal sealed class WelcomeForm : WizardForm
     internal WelcomeForm(InstallerOptions previous)
         : base(false, 640, 450)
     {
-        AddHeader("Welcome to Meow Browser", "A simple, fast browser for everyday use.", 640);
+        AddHeader("Welcome to Meow Browser", "Your browser, your way.", 640);
 
         heading = Label("Choose your setup options", 38, 163, 560, 30, 15F,
             Ink, FontStyle.Regular, ContentAlignment.MiddleLeft);
@@ -455,7 +529,8 @@ internal sealed class WelcomeForm : WizardForm
         language.DropDownStyle = ComboBoxStyle.DropDownList;
         language.Items.Add("English");
         language.Items.Add("Русский");
-        language.SelectedIndex = previous != null && previous.Russian ? 1 : 0;
+        language.SelectedIndex = previous != null ? (previous.Russian ? 1 : 0) :
+            (System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? 1 : 0);
         language.Location = new Point(190, 207);
         language.Size = new Size(190, 30);
         language.Font = new Font("Segoe UI", 9F);
@@ -490,6 +565,10 @@ internal sealed class WelcomeForm : WizardForm
             550, 24, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft);
         Controls.Add(subtitle);
 
+        step = Label("Step 1 of 4", 40, 399, 220, 34, 9F,
+            Muted, FontStyle.Regular, ContentAlignment.MiddleLeft);
+        Controls.Add(step);
+
         cancelButton = Button("Cancel", 384, 399, 100, 34, false);
         cancelButton.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(cancelButton);
@@ -518,11 +597,12 @@ internal sealed class WelcomeForm : WizardForm
             "Meow Browser будет установлен для вашей учётной записи Windows.");
         cancelButton.Text = InstallerResources.Text(Russian, "Cancel", "Отмена");
         continueButton.Text = InstallerResources.Text(Russian, "Continue", "Продолжить");
+        step.Text = InstallerResources.Text(Russian, "Step 1 of 4", "Шаг 1 из 4");
 
         HeaderTitle.Text = InstallerResources.Text(Russian,
-            "Welcome to Meow Browser", "Добро пожаловать в Meow Browser");
+            "Welcome to Meow Browser", "Установите Meow Browser");
         HeaderSubtitle.Text = InstallerResources.Text(Russian,
-            "A simple, fast browser for everyday use.", "Простой и быстрый браузер на каждый день.");
+            "Your browser, your way.", "Браузер, который можно настроить под себя.");
     }
 
     private void Browse(object sender, EventArgs args)
@@ -567,43 +647,49 @@ internal sealed class WelcomeForm : WizardForm
 internal sealed class ConfirmationForm : WizardForm
 {
     internal ConfirmationForm(InstallerOptions options)
-        : base(options.Russian, 600, 350)
+        : base(options.Russian, 640, 450)
     {
         bool ru = options.Russian;
         AddHeader(
             InstallerResources.Text(ru, "Ready to install?", "Готовы к установке?"),
             InstallerResources.Text(ru, "Please confirm before Meow Browser is installed.",
                 "Подтвердите установку Meow Browser."),
-            600);
+            640);
 
         Controls.Add(Label(
             InstallerResources.Text(ru,
                 "Are you sure you want to install Meow Browser on this PC?",
                 "Вы действительно хотите установить Meow Browser на этот компьютер?"),
-            40, 174, 520, 48, 12F, Ink, FontStyle.Regular, ContentAlignment.MiddleLeft));
+            40, 170, 560, 48, 12F, Ink, FontStyle.Regular, ContentAlignment.MiddleLeft));
 
         Panel details = new Panel
         {
-            Location = new Point(40, 238),
-            Size = new Size(520, 52),
-            BackColor = Color.FromArgb(248, 249, 250),
-            BorderStyle = BorderStyle.FixedSingle
+            Location = new Point(40, 230),
+            Size = new Size(560, 94),
+            BackColor = Soft
         };
-        details.Controls.Add(Label(options.InstallPath, 14, 8, 490, 20, 9F,
-            Ink, FontStyle.Regular, ContentAlignment.MiddleLeft));
+        details.Controls.Add(Label(InstallerResources.Text(ru, "Installation folder", "Папка установки"),
+            16, 10, 528, 20, 9F, Muted, FontStyle.Bold, ContentAlignment.MiddleLeft));
+        Label path = Label(options.InstallPath, 16, 33, 528, 24, 10F, Ink, FontStyle.Regular, ContentAlignment.MiddleLeft);
+        path.AutoEllipsis = true;
+        details.Controls.Add(path);
         details.Controls.Add(Label(
             InstallerResources.Text(ru,
                 options.DesktopShortcut ? "A desktop shortcut will be created." : "No desktop shortcut will be created.",
                 options.DesktopShortcut ? "Будет создан ярлык на рабочем столе." : "Ярлык на рабочем столе создаваться не будет."),
-            14, 29, 490, 17, 8F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
+            16, 64, 528, 20, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
         Controls.Add(details);
+        Controls.Add(Label(InstallerResources.Text(ru, "Your existing browser profile is kept.", "Существующий профиль браузера сохраняется."),
+            40, 338, 560, 24, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
+        Controls.Add(Label(InstallerResources.Text(ru, "Step 2 of 4", "Шаг 2 из 4"),
+            40, 399, 220, 34, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
 
-        Button back = Button(InstallerResources.Text(ru, "Back", "Назад"), 344, 300, 100, 34, false);
+        Button back = Button(InstallerResources.Text(ru, "Back", "Назад"), 384, 399, 100, 34, false);
         back.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(back);
         CancelButton = back;
 
-        Button install = Button(InstallerResources.Text(ru, "Yes, install", "Да, установить"), 454, 300, 106, 34, true);
+        Button install = Button(InstallerResources.Text(ru, "Install", "Установить"), 494, 399, 106, 34, true);
         install.Click += delegate { DialogResult = DialogResult.OK; Close(); };
         Controls.Add(install);
         AcceptButton = install;
@@ -615,34 +701,35 @@ internal sealed class InstallProgressForm : WizardForm
     private readonly InstallerOptions options;
     private readonly BackgroundWorker worker = new BackgroundWorker();
     private readonly Label message;
-    private readonly ProgressBar progress;
+    private readonly MeowProgress progress;
+    private readonly Label percentage;
 
     internal InstallProgressForm(InstallerOptions installOptions)
-        : base(installOptions.Russian, 620, 330)
+        : base(installOptions.Russian, 640, 450)
     {
         options = installOptions;
         bool ru = options.Russian;
 
-        Controls.Add(Logo(270, 24, 80, 90));
-        Controls.Add(Label(InstallerResources.Text(ru, "Installing Meow Browser...", "Установка Meow Browser..."),
-            35, 127, 550, 34, 15F, Ink, FontStyle.Regular, ContentAlignment.MiddleCenter));
+        AddHeader(InstallerResources.Text(ru, "Installing Meow Browser", "Установка Meow Browser"),
+            InstallerResources.Text(ru, "Preparing your new browser.", "Подготавливаем браузер к работе."), 640);
 
         message = Label(InstallerResources.Text(ru, "Preparing files...", "Подготовка файлов..."),
-            42, 171, 536, 22, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleCenter);
+            40, 205, 490, 28, 11F, Ink, FontStyle.Regular, ContentAlignment.MiddleLeft);
         Controls.Add(message);
+        percentage = Label("0%", 535, 205, 65, 28, 12F,
+            Ink, FontStyle.Bold, ContentAlignment.MiddleRight);
+        Controls.Add(percentage);
 
-        progress = new ProgressBar
+        progress = new MeowProgress
         {
-            Location = new Point(42, 206),
-            Size = new Size(536, 12),
-            Minimum = 0,
-            Maximum = 100,
-            Style = ProgressBarStyle.Continuous
+            Location = new Point(40, 248),
+            Size = new Size(560, 12),
+            AccessibleName = InstallerResources.Text(ru, "Installation progress", "Ход установки")
         };
         Controls.Add(progress);
 
-        Controls.Add(Label("MEOW BROWSER", 40, 246, 540, 26, 9F,
-            Muted, FontStyle.Bold, ContentAlignment.MiddleCenter));
+        Controls.Add(Label(InstallerResources.Text(ru, "Step 3 of 4", "Шаг 3 из 4"),
+            40, 399, 220, 34, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
 
         worker.WorkerReportsProgress = true;
         worker.DoWork += InstallFiles;
@@ -666,14 +753,15 @@ internal sealed class InstallProgressForm : WizardForm
             "MeowEngine.exe",
             "MeowJsWorker.exe",
             "MeowBrowser.ico",
-            "License.txt"
+            "License.txt",
+            "ThirdPartyNotices.txt"
         };
 
         for (int i = 0; i < files.Length; i++)
         {
             string statusText = InstallerResources.Text(options.Russian,
                 "Installing " + files[i] + "...", "Установка " + files[i] + "...");
-            task.ReportProgress(8 + (i + 1) * 14, statusText);
+            task.ReportProgress(8 + i * 70 / files.Length, statusText);
             CopyResource(files[i], Path.Combine(options.InstallPath, files[i]));
         }
 
@@ -700,7 +788,8 @@ internal sealed class InstallProgressForm : WizardForm
 
     private void ProgressChanged(object sender, ProgressChangedEventArgs args)
     {
-        progress.Value = Math.Max(progress.Minimum, Math.Min(progress.Maximum, args.ProgressPercentage));
+        progress.Value = args.ProgressPercentage;
+        percentage.Text = progress.Value + "%";
         message.Text = args.UserState as string ?? String.Empty;
     }
 
@@ -769,30 +858,35 @@ internal sealed class CompleteForm : WizardForm
     private readonly InstallerOptions options;
 
     internal CompleteForm(InstallerOptions installOptions)
-        : base(installOptions.Russian, 580, 340)
+        : base(installOptions.Russian, 640, 450)
     {
         options = installOptions;
         bool ru = options.Russian;
 
-        Controls.Add(Logo(45, 54, 72, 82));
-        Controls.Add(Label(InstallerResources.Text(ru, "Installation complete", "Установка завершена"),
-            138, 58, 390, 34, 18F, Ink, FontStyle.Regular, ContentAlignment.MiddleLeft));
-        Controls.Add(Label(InstallerResources.Text(ru,
-            "Meow Browser is ready to use.", "Meow Browser готов к работе."),
-            140, 98, 390, 26, 10F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
+        AddHeader(InstallerResources.Text(ru, "You're all set!", "Всё готово!"),
+            InstallerResources.Text(ru, "Meow Browser is ready to use.", "Meow Browser готов к работе."), 640);
+        Panel success = new Panel { Location = new Point(40, 176), Size = new Size(560, 92), BackColor = Color.FromArgb(234, 246, 237) };
+        success.Controls.Add(Label("✓", 18, 16, 52, 52, 25F, Color.FromArgb(38, 111, 64), FontStyle.Bold, ContentAlignment.MiddleCenter));
+        success.Controls.Add(Label(InstallerResources.Text(ru, "Installation complete", "Установка завершена"),
+            84, 17, 450, 28, 13F, Ink, FontStyle.Bold, ContentAlignment.MiddleLeft));
+        success.Controls.Add(Label(InstallerResources.Text(ru, "Version " + InstallerResources.Version + " is installed.", "Установлена версия " + InstallerResources.Version + "."),
+            84, 48, 450, 25, 10F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
+        Controls.Add(success);
 
         launch = new CheckBox
         {
             Text = InstallerResources.Text(ru, "Launch Meow Browser now", "Запустить Meow Browser"),
-            Location = new Point(44, 202),
+            Location = new Point(40, 310),
             Size = new Size(350, 28),
             Checked = true,
             ForeColor = Ink
         };
         Controls.Add(launch);
 
+        Controls.Add(Label(InstallerResources.Text(ru, "Step 4 of 4", "Шаг 4 из 4"),
+            40, 399, 220, 34, 9F, Muted, FontStyle.Regular, ContentAlignment.MiddleLeft));
         Button finish = Button(InstallerResources.Text(ru, "Finish", "Готово"),
-            430, 268, 100, 34, true);
+            494, 399, 106, 34, true);
         finish.Click += Finish;
         Controls.Add(finish);
         AcceptButton = finish;

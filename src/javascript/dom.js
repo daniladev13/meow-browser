@@ -1,5 +1,5 @@
 // Evaluated once per document. Only JSON crosses the renderer boundary.
-((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument) => {
+((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument,parseCssDeclarations,parseCssRules,queryCssDOM) => {
   // QuickJS builds used by older packaged runtimes do not expose every ES2022
   // helper. Install small spec-compatible fallbacks before page code runs.
   if (!Array.prototype.at) Object.defineProperty(Array.prototype,"at",{
@@ -85,9 +85,11 @@
   const stringify=JSON.stringify.bind(JSON);
   let serial = 0, activeButtons = new Map();
   const networkQueue = [], networkPending = new Map();
+  const mediaOps=[];let mediaBytes=0,mediaSerial=0,mediaTrackSerial=0;
   const cookieWrites=[];
   let pendingNavigation=null;
   let documentReady=false;const insertedScripts=new WeakSet();
+  const customDefinitions=new Map(),customWaiters=new Map(),customUpgraded=new WeakSet(),customConnected=new WeakSet(),constructionStack=[],shadowRoots=new WeakMap();
   let networkSerial = 0, networkTotal = 0;
   // Time comes from Rust's monotonic clock. A timer never owns a native thread.
   let now = 0, timerSerial = 0;
@@ -126,6 +128,7 @@
   function nextDelay(){
     let next = Infinity;
     for(const t of timers.values()) next = Math.min(next,t.due);
+    if(networkQueue.length||mediaOps.length)return 16;
     return next === Infinity ? 4294967295 : Math.max(16,Math.min(2147483647,Math.ceil(next-now)));
   }
   function log(...args) {
@@ -197,22 +200,38 @@
   globalThis.removeEventListener = win.removeEventListener.bind(win);
   globalThis.dispatchEvent = win.dispatchEvent.bind(win);
   function styleFor(node){
-    const fields=()=>new Map((node.getAttribute("style")||"").split(";").filter(v=>v.includes(":")).map(v=>{
-      const i=v.indexOf(":");return [v.slice(0,i).trim().toLowerCase(),v.slice(i+1).trim()];
-    }));
-    const key=k=>k.replace(/[A-Z]/g,c=>"-"+c.toLowerCase());
+    let previous=null,parsed=new Map();
+    const fields=()=>{
+      const raw=node.getAttribute("style")||"";
+      if(raw!==previous){parsed=new Map();for(const [name,value,important] of cssDeclarations(raw)){if(important||!parsed.get(name)?.important)parsed.set(name,{value,important})}previous=raw}
+      return parsed;
+    };
+    const key=k=>String(k).startsWith("--")?String(k):String(k).replace(/[A-Z]/g,c=>"-"+c.toLowerCase());
+    const serialise=map=>[...map].map(([name,item])=>name+":"+item.value+(item.important?" !important":"")).join("; ");
     const api={
-      get cssText(){return node.getAttribute("style")||""},
+      get cssText(){return serialise(fields())},
       set cssText(v){node.setAttribute("style",String(v??""))},
       get length(){return fields().size},
       item(i){return [...fields().keys()][Number(i)]||""},
-      getPropertyValue(k){return fields().get(k)||""},
-      setProperty(k,v){const m=fields();if(v===""||v==null)m.delete(k);else m.set(k,String(v));node.setAttribute("style",[...m].map(([a,b])=>a+":"+b).join(";"))},
-      removeProperty(k){const v=api.getPropertyValue(k);api.setProperty(k,"");return v}
+      getPropertyValue(k){return fields().get(key(k))?.value||""},
+      getPropertyPriority(k){return fields().get(key(k))?.important?"important":""},
+      setProperty(k,v,priority=""){
+        k=key(k);const map=fields();
+        if(v===""||v==null)map.delete(k);
+        else{
+          if(priority!==""&&String(priority).toLowerCase()!=="important")return;
+          const declaration=cssDeclarations(k+":"+String(v)+(priority?" !important":""));
+          if(declaration.length!==1||declaration[0][0]!==k)return;
+          map.set(k,{value:declaration[0][1],important:declaration[0][2]});
+        }
+        node.setAttribute("style",serialise(map));
+      },
+      removeProperty(k){const value=api.getPropertyValue(k);api.setProperty(k,"");return value},
+      [Symbol.iterator](){return fields().keys()}
     };
     return new Proxy(api,{
-      get:(o,k)=>k in o?o[k]:api.getPropertyValue(key(k)),
-      set:(o,k,v)=>{if(k in o){Reflect.set(o,k,v);return true}api.setProperty(key(k),v);return true}
+      get:(o,k)=>k in o?o[k]:typeof k==="string"?api.getPropertyValue(k):undefined,
+      set:(o,k,v)=>{if(k in o){Reflect.set(o,k,v);return true}api.setProperty(k,v);return true}
     });
   }
   function splitSelector(selector, delimiter) {
@@ -321,6 +340,35 @@
       return visit(el,parts.length-1);
     });
   }
+  let nativeQueryVersion=-1,nativeQueryTree="",nativeQueryNodes=[],nativeQueryCache=new Map();
+  function nativeQuery(selector){
+    if(!/:has\(|:nth-(?:last-)?child\([^)]*\bof\b|:is\(|:where\(|:not\(|\\/.test(selector)||selector.includes(":scope"))return null;
+    if(nativeQueryVersion!==styleVersion){
+      nativeQueryVersion=styleVersion;nativeQueryCache.clear();nativeQueryNodes=[];
+      const root={tag:"#document",attrs:{},children:[]},stack=[[doc,root,0]];
+      while(stack.length&&nativeQueryNodes.length<30000){
+        const [node,out,depth]=stack.pop();nativeQueryNodes.push(node);
+        if(depth>=32)continue;
+        // Push in reverse order, but attach children in document order.
+        const pending=[];
+        for(const child of node.childNodes||[]){
+          if(child instanceof Text){out.children.push({Text:child.data?" ": ""});continue}
+          if(!(child instanceof Element))continue;
+          const element={tag:child.localName,attrs:child.attrs,children:[]};out.children.push({Element:element});pending.push([child,element,depth+1]);
+        }
+        for(let i=pending.length-1;i>=0;i--)stack.push(pending[i]);
+      }
+      // Do not use a partially indexed tree if the node count was exceeded.
+      nativeQueryTree=stack.length?"":JSON.stringify(root);
+      if(nativeQueryTree.length>2*1024*1024)nativeQueryTree="";
+    }
+    if(!nativeQueryTree)return null;
+    if(nativeQueryCache.has(selector))return nativeQueryCache.get(selector);
+    const response=queryCssDOM(nativeQueryTree,selector);
+    if(response==null)return null;
+    const nodes=JSON.parse(response).map(index=>nativeQueryNodes[index]).filter(Boolean);
+    if(nativeQueryCache.size>=128)nativeQueryCache.clear();nativeQueryCache.set(selector,nodes);return nodes;
+  }
   const observers = new Set();
   let styleVersion=0, sheetVersion=0, compiledStyleVersion=-1, compiledStyleRules=[], computedStyleCache=new WeakMap();
   let externalStyleEntries=[];
@@ -338,6 +386,15 @@
   }
   function notifyMutation(target,type,detail={}){
     if(!documentReady)return;
+    if(type==="childList"){
+      for(const node of detail.removedNodes||[])customConnection(node,false);
+      for(const node of detail.addedNodes||[])customConnection(node,node.isConnected);
+    }
+    if(type==="attributes"&&customUpgraded.has(target)){
+      const ctor=customDefinitions.get(target.localName);
+      if(ctor&&Array.from(ctor.observedAttributes||[]).includes(detail.attributeName)&&typeof target.attributeChangedCallback==="function")
+        safely(()=>target.attributeChangedCallback(detail.attributeName,detail.oldValue??null,target.getAttribute(detail.attributeName)));
+    }
     styleVersion++;
     computedStyleCache=new WeakMap();
     const isSheetNode=node=>{
@@ -368,8 +425,8 @@
   }
   class Node extends Events {
     get ownerDocument(){return this.nodeType===9?null:doc}
-    get isConnected(){return this.getRootNode()===doc}
-    getRootNode(){let node=this;while(node.parentNode)node=node.parentNode;return node}
+    get isConnected(){return this.getRootNode({composed:true})===doc}
+    getRootNode(options={}){let node=this;while(node.parentNode)node=node.parentNode;return options.composed&&node instanceof ShadowRoot?node.host.getRootNode(options):node}
     contains(other){for(let node=other;node;node=node.parentNode)if(node===this)return true;return false}
     hasChildNodes(){return !!this.childNodes?.length}
     get parentElement(){return this.parentNode instanceof Element?this.parentNode:null}
@@ -378,7 +435,7 @@
       if(this instanceof Text)return new Text(this.data);
       if(this instanceof Comment)return new Comment(this.data);
       const copy=this.nodeType===11?new DocumentFragment():createElement(this.localName,this.attrs,this.namespaceURI);
-      if(deep)for(const child of this.childNodes)copy.appendChild(child.cloneNode(true));
+      if(deep){const source=this.localName==="template"?this.content:this;const target=copy.localName==="template"?copy.content:copy;for(const child of source.childNodes)target.appendChild(child.cloneNode(true));}
       return copy;
     }
   }
@@ -461,7 +518,7 @@
     get outerHTML(){const attrs=Object.entries(this.attrs).map(([k,v])=>" "+k+"=\""+escapeHTML(String(v)).replaceAll("\"","&quot;")+"\"").join("");return "<"+this.localName+attrs+">"+(voidElements.has(this.localName)?"":this.innerHTML+"</"+this.localName+">")}
     getAttribute(k){return this.attrs[String(k).toLowerCase()]??null}
     hasAttribute(k){return this.getAttribute(k)!==null}
-    setAttribute(k,v){k=String(k).toLowerCase();const old=this.attrs[k]??null;const value=String(v);this.attrs[k]=value;if(old!==value)notifyMutation(this,"attributes",{attributeName:k,oldValue:old});if(k==="src")scheduleInsertedScripts(this)}
+    setAttribute(k,v){k=String(k).toLowerCase();const old=this.attrs[k]??null;const value=String(v);this.attrs[k]=value;if(old!==value)notifyMutation(this,"attributes",{attributeName:k,oldValue:old});if(k==="src"){scheduleInsertedScripts(this);if(this instanceof HTMLMediaElement)attachMediaSource(this,value)}}
     removeAttribute(k){k=String(k).toLowerCase();if(Object.prototype.hasOwnProperty.call(this.attrs,k)){const old=this.attrs[k];delete this.attrs[k];notifyMutation(this,"attributes",{attributeName:k,oldValue:old})}}
     toggleAttribute(k,force){const has=this.hasAttribute(k),next=force===undefined?!has:!!force;if(next)this.setAttribute(k,"");else this.removeAttribute(k);return next}
     appendChild(node){
@@ -504,13 +561,13 @@
       const pending=[...this.children].reverse();
       while(pending.length){const child=pending.pop();yield child;for(let i=child.childNodes.length-1;i>=0;i--){const nested=child.childNodes[i];if(nested instanceof Element)pending.push(nested)}}
     }
-    matches(s){return matches(this,s)}
+    matches(s){const native=this.getRootNode()===doc?nativeQuery(String(s)):null;return native?native.includes(this):matches(this,s)}
     closest(s){for(let p=this;p instanceof Element;p=p.parentNode)if(p.matches(s))return p;return null}
     contains(node){for(let p=node;p;p=p.parentNode)if(p===this)return true;return false}
     getElementsByTagName(tag){tag=String(tag).toLowerCase();return HTMLCollection.from([...this.descendants()].filter(n=>tag==="*"||n.localName===tag))}
     getElementsByClassName(names){const wanted=String(names).trim().split(/\s+/).filter(Boolean);return HTMLCollection.from([...this.descendants()].filter(n=>wanted.every(c=>n.classList.contains(c))))}
-    querySelectorAll(s){return NodeList.from([...this.descendants()].filter(n=>matches(n,s)))}
-    querySelector(s){for(const n of this.descendants())if(matches(n,s))return n;return null}
+    querySelectorAll(s){const native=this.getRootNode()===doc?nativeQuery(String(s)):null;return NodeList.from(native?native.filter(n=>n!==this&&this.contains(n)):[...this.descendants()].filter(n=>matches(n,s)))}
+    querySelector(s){const native=this.getRootNode()===doc?nativeQuery(String(s)):null;if(native)return native.find(n=>n!==this&&this.contains(n))||null;for(const n of this.descendants())if(matches(n,s))return n;return null}
     insertAdjacentHTML(position,html){const nodes=parseFragment(String(html),["beforebegin","afterend"].includes(position)?this.parentElement:this);if(position==="beforeend")this.append(...nodes);else if(position==="afterbegin")this.prepend(...nodes);else if(position==="beforebegin")this.before(...nodes);else if(position==="afterend")this.after(...nodes);else throw TypeError("Invalid position")}
     focus(){doc.activeElement=this;this.dispatchEvent(new Event("focus"))}
     blur(){if(doc.activeElement===this)doc.activeElement=doc.body;this.dispatchEvent(new Event("blur"))}
@@ -525,6 +582,11 @@
     removeAttributeNS(_namespace,name){this.removeAttribute(name)}
     hasAttributeNS(_namespace,name){return this.hasAttribute(name)}
     get baseURI(){return doc.baseURI}
+    attachShadow(options={}){
+      if(shadowRoots.has(this)||!["open","closed"].includes(options.mode))throw new DOMException("Invalid shadow root","NotSupportedError");
+      const root=new ShadowRoot(this,options.mode,!!options.delegatesFocus);shadowRoots.set(this,root);return root;
+    }
+    get shadowRoot(){const root=shadowRoots.get(this);return root?.mode==="open"?root:null}
     get clientWidth(){return elementSize(this,"width")}
     get clientHeight(){return elementSize(this,"height")}
     get offsetWidth(){return this.clientWidth} get offsetHeight(){return this.clientHeight}
@@ -538,11 +600,27 @@
     get scrollTop(){return this._scrollTop||0} set scrollTop(value){this._scrollTop=Number(value)||0}
     get scrollLeft(){return this._scrollLeft||0} set scrollLeft(value){this._scrollLeft=Number(value)||0}
   }
-  class HTMLElement extends Element {}
+  class HTMLElement extends Element {
+    constructor(tag,attrs={}){
+      const existing=constructionStack.at(-1);
+      if(existing){
+        super(existing.localName,existing.attrs);constructionStack.pop();return existing;
+      }
+      super(tag||"div",attrs);
+    }
+  }
   class SVGElement extends Element {}
   class DocumentFragment extends ParentNode {
     constructor(){super("#fragment")}
     get nodeType(){return 11} get nodeName(){return "#document-fragment"}
+  }
+  class HTMLTemplateElement extends HTMLElement{
+    constructor(attrs={}){super("template",attrs);this.content=new DocumentFragment()}
+    get innerHTML(){return this.content.innerHTML}
+    set innerHTML(value){this.content.innerHTML=String(value)}
+  }
+  class ShadowRoot extends DocumentFragment{
+    constructor(host,mode,delegatesFocus){super();this.host=host;this.mode=mode;this.delegatesFocus=delegatesFocus;this.localName="#shadow-root"}
   }
   class Document extends ParentNode {
     constructor(){super("#document")}
@@ -559,6 +637,62 @@
     remove(){this.parentNode?.removeChild(this)}
   }
   const htmlNamespace="http://www.w3.org/1999/xhtml",svgNamespace="http://www.w3.org/2000/svg";
+  function upgradeCustom(element){
+    const ctor=customDefinitions.get(element.localName);
+    if(!ctor||customUpgraded.has(element))return;
+    customUpgraded.add(element);
+    const original=Object.getPrototypeOf(element),depth=constructionStack.length;
+    try{
+      Object.setPrototypeOf(element,ctor.prototype);constructionStack.push(element);
+      const result=new ctor();
+      if(result!==element)throw TypeError("Invalid custom element constructor");
+      for(const name of ctor.observedAttributes||[]){if(element.hasAttribute(name)&&typeof element.attributeChangedCallback==="function")element.attributeChangedCallback(name,null,element.getAttribute(name))}
+    }catch(error){Object.setPrototypeOf(element,original);customUpgraded.delete(element);reportError(error)}
+    finally{constructionStack.length=depth}
+  }
+  function customConnection(root,connected){
+    if(!(root instanceof Element))return;
+    for(const element of [root,...root.descendants()]){
+      if(connected){upgradeCustom(element);if(customUpgraded.has(element)&&!customConnected.has(element)){customConnected.add(element);if(typeof element.connectedCallback==="function")safely(()=>element.connectedCallback())}}
+      else if(customConnected.has(element)){customConnected.delete(element);if(typeof element.disconnectedCallback==="function")safely(()=>element.disconnectedCallback())}
+      const shadow=shadowRoots.get(element);if(shadow)for(const child of shadow.children)customConnection(child,connected);
+    }
+  }
+  globalThis.CustomElementRegistry=class CustomElementRegistry{
+    define(name,ctor,options={}){
+      name=String(name);
+      if(!/^[a-z][.0-9_a-z-]*-[.0-9_a-z-]*$/.test(name)||typeof ctor!=="function")throw new DOMException("Invalid custom element definition","SyntaxError");
+      if(options.extends)throw new DOMException("Customized built-in elements are unsupported","NotSupportedError");
+      if(customDefinitions.has(name)||[...customDefinitions.values()].includes(ctor)||customDefinitions.size>=512)throw new DOMException("Definition unavailable","NotSupportedError");
+      customDefinitions.set(name,ctor);
+      for(const element of doc.getElementsByTagName(name))customConnection(element,element.isConnected);
+      customWaiters.get(name)?.forEach(resolve=>resolve(ctor));customWaiters.delete(name);
+    }
+    get(name){return customDefinitions.get(String(name))}
+    whenDefined(name){name=String(name);if(customDefinitions.has(name))return Promise.resolve(customDefinitions.get(name));return new Promise(resolve=>{if(customWaiters.size>=512)throw RangeError("Custom element limit");const list=customWaiters.get(name)||[];list.push(resolve);customWaiters.set(name,list)})}
+    upgrade(root){if(root instanceof Element)upgradeCustom(root);for(const element of root.descendants?.()||[])upgradeCustom(element)}
+  };
+  globalThis.customElements=new CustomElementRegistry();
+  class HTMLMediaElement extends HTMLElement{
+    constructor(tag,attrs={}){super(tag,attrs);this._volume=1;this._time=0;this.playbackRate=1}
+    get paused(){return true} get ended(){return false} get duration(){return NaN}
+    get readyState(){return 0} get networkState(){return this.src?1:0} get currentSrc(){return this.src||this.querySelector("source[src]")?.src||""}
+    get controls(){return this.hasAttribute("controls")}set controls(v){this.toggleAttribute("controls",!!v)}
+    get autoplay(){return this.hasAttribute("autoplay")}set autoplay(v){this.toggleAttribute("autoplay",!!v)}
+    get loop(){return this.hasAttribute("loop")}set loop(v){this.toggleAttribute("loop",!!v)}
+    get muted(){return this.hasAttribute("muted")}set muted(v){this.toggleAttribute("muted",!!v)}
+    get volume(){return this._volume}set volume(v){v=Number(v);if(!(v>=0&&v<=1))throw new DOMException("Volume out of range","IndexSizeError");this._volume=v}
+    get currentTime(){return this._time}set currentTime(v){this._time=Math.max(0,Number(v)||0)}
+    get buffered(){return {length:0,start(){throw RangeError("No buffered range")},end(){throw RangeError("No buffered range")}}}
+    canPlayType(type){return /^(video\/(mp4|webm|ogg)|audio\/(mpeg|mp4|webm|ogg|wav|aac))(;|$)/i.test(String(type))?"maybe":""}
+    load(){this._time=0;this.dispatchEvent(new Event("loadstart"))}
+    play(){return Promise.reject(new DOMException("Use the native media playback control","NotSupportedError"))}
+    pause(){}
+  }
+  class HTMLVideoElement extends HTMLMediaElement{constructor(attrs={}){super("video",attrs)}get poster(){return this.getAttribute("poster")||""}set poster(v){this.setAttribute("poster",v)}get videoWidth(){return 0}get videoHeight(){return 0}}
+  class HTMLAudioElement extends HTMLMediaElement{constructor(attrs={}){super("audio",attrs)}}
+  for(const [name,value] of Object.entries({NETWORK_EMPTY:0,NETWORK_IDLE:1,NETWORK_LOADING:2,NETWORK_NO_SOURCE:3,HAVE_NOTHING:0,HAVE_METADATA:1,HAVE_CURRENT_DATA:2,HAVE_FUTURE_DATA:3,HAVE_ENOUGH_DATA:4})){HTMLMediaElement[name]=value;HTMLMediaElement.prototype[name]=value}
+  Object.assign(globalThis,{ShadowRoot,HTMLMediaElement,HTMLVideoElement,HTMLAudioElement,HTMLTemplateElement});
   const constructors=new Map();
   for(const [tag,name] of Object.entries({html:"HTMLHtmlElement",head:"HTMLHeadElement",body:"HTMLBodyElement",div:"HTMLDivElement",span:"HTMLSpanElement",p:"HTMLParagraphElement",a:"HTMLAnchorElement",area:"HTMLAreaElement",img:"HTMLImageElement",input:"HTMLInputElement",textarea:"HTMLTextAreaElement",button:"HTMLButtonElement",form:"HTMLFormElement",select:"HTMLSelectElement",option:"HTMLOptionElement",script:"HTMLScriptElement",style:"HTMLStyleElement",link:"HTMLLinkElement",meta:"HTMLMetaElement",iframe:"HTMLIFrameElement",canvas:"HTMLCanvasElement",table:"HTMLTableElement",ul:"HTMLUListElement",ol:"HTMLOListElement",li:"HTMLLIElement"})){
     const Constructor=class extends HTMLElement {constructor(attrs={}){super(tag,attrs)}};
@@ -567,9 +701,9 @@
   }
   function createElement(tag,attrs={},namespace=htmlNamespace){
     tag=String(tag).toLowerCase();
-    const Constructor=constructors.get(tag);
+    const Constructor=tag==="video"?HTMLVideoElement:tag==="audio"?HTMLAudioElement:tag==="template"?HTMLTemplateElement:constructors.get(tag);
     const element=namespace===svgNamespace?new SVGElement(tag,attrs):Constructor?new Constructor(attrs):new HTMLElement(tag,attrs);
-    element.namespaceURI=namespace;return element;
+    element.namespaceURI=namespace;if(namespace===htmlNamespace&&customDefinitions.has(tag))upgradeCustom(element);return element;
   }
   Object.assign(globalThis,{Element,HTMLElement,SVGElement,Document,HTMLDocument,DocumentFragment,Text,Comment});
   globalThis.DOMRect=class DOMRect {
@@ -601,7 +735,7 @@
         if(child.Element){
           const entry=child.Element,ns=entry.tag==="svg"?svgNamespace:inherited;
           const node=createElement(entry.tag,entry.attrs,ns);
-          node.parentNode=parent;parent.childNodes.push(node);pending.push([entry,node,ns]);
+          node.parentNode=parent;parent.childNodes.push(node);pending.push([entry,node.localName==="template"?node.content:node,ns]);
         }else{const node=child.Comment!==undefined?new Comment(child.Comment):new Text(child.Text);node.parentNode=parent;parent.childNodes.push(node)}
       }
     }
@@ -662,16 +796,13 @@
     }
     parts.push(value.slice(start).trim());return parts.filter(Boolean);
   }
+  const declarationCache=new Map();
   function cssDeclarations(value){
-    const out=[];
-    for(const item of splitCss(String(value),';').slice(0,160)){
-      const i=item.indexOf(":");if(i<=0)continue;
-      const name=item.slice(0,i).trim().toLowerCase();let v=item.slice(i+1).trim();
-      if(!/^(--[\w-]+|[a-z][\w-]*)$/.test(name)||v.length>512)continue;
-      const important=/\s*!important\s*$/i.test(v);if(important)v=v.replace(/\s*!important\s*$/i,"").trim();
-      out.push([name,v,important]);
-    }
-    return out;
+    value=String(value);
+    if(declarationCache.has(value))return declarationCache.get(value);
+    const result=JSON.parse(parseCssDeclarations(value));
+    if(value.length<8192){if(declarationCache.size>=512)declarationCache.clear();declarationCache.set(value,result)}
+    return result;
   }
   function cssMediaMatches(query){
     const q=String(query||"").trim().toLowerCase();if(!q||q==="all"||q==="screen")return true;
@@ -697,36 +828,12 @@
     const m=q.match(/^\(?\s*([\w-]+)\s*:\s*([^)]*)\)?$/);if(!m)return false;
     return ["display","position","color","background-color","font","font-size","font-family","font-weight","width","height","min-width","max-width","margin","padding","gap","border","border-radius","box-sizing","overflow","text-align","white-space","opacity","flex","flex-direction","flex-wrap","flex-grow","flex-shrink","justify-content","align-items","grid-template-columns","transform"].includes(m[1])&&!!m[2].trim();
   }
-  function addCssRules(source,rules,depth=0){
-    if(depth>8||rules.length>=4096)return;
-    const text=String(source||"").slice(0,2*1024*1024).replace(/\/\*[\s\S]*?\*\//g,"");
-    let cursor=0;
-    while(cursor<text.length&&rules.length<4096){
-      const open=text.indexOf("{",cursor);if(open<0)break;
-      const header=text.slice(cursor,open).trim();let level=1,quote="",close=open+1;
-      for(;close<text.length;close++){
-        const c=text[close];if(quote){if(c===quote&&text[close-1]!=="\\")quote="";continue}
-        if(c==='"'||c==="'"){quote=c;continue}
-        if(c==="{")level++;else if(c==="}"&&--level===0)break;
-      }
-      if(close>=text.length)break;
-      const body=text.slice(open+1,close),at=header.toLowerCase();
-      if(at.startsWith("@media")){if(cssMediaMatches(header.slice(6)))addCssRules(body,rules,depth+1)}
-      else if(at.startsWith("@supports")){if(cssSupports(header.slice(9)))addCssRules(body,rules,depth+1)}
-      else if(at.startsWith("@layer")||at.startsWith("@container")){addCssRules(body,rules,depth+1)}
-      else if(!header.startsWith("@")){
-        const declarations=cssDeclarations(body);
-        if(declarations.length){
-          for(const selector of splitCss(header,',').slice(0,24)){
-            if(selector.length>256||rules.length>=4096)continue;
-            const ids=(selector.match(/#[\w-]+/g)||[]).length;
-            const classes=(selector.match(/[.\[:][\w-]+/g)||[]).length;
-            const tags=(selector.match(/(?:^|[\s>+~])([a-z][\w-]*)/gi)||[]).length;
-            rules.push({selector,declarations,rank:[ids,classes,tags],order:rules.length});
-          }
-        }
-      }
-      cursor=close+1;
+  function addCssRules(source,rules,base=doc.baseURI){
+    if(rules.length>=4096)return;
+    const parsed=JSON.parse(parseCssRules(String(source||""),String(base),innerWidth,innerHeight));
+    for(const [selector,declarations,rank] of parsed){
+      if(rules.length>=4096)break;
+      rules.push({selector,declarations,rank,order:rules.length});
     }
   }
   function ensureCssRules(){
@@ -741,7 +848,7 @@
         let target="";try{target=new URL(href,location.href).href}catch{}
         if(target&&byUrl.has(target)){
           used.add(target);
-          if(!node.hasAttribute("disabled")&&cssMediaMatches(node.getAttribute("media")||"all"))addCssRules(byUrl.get(target),rules);
+          if(!node.hasAttribute("disabled")&&cssMediaMatches(node.getAttribute("media")||"all"))addCssRules(byUrl.get(target),rules,target);
         }
       }
     }
@@ -898,8 +1005,10 @@
   }
   class Headers {
     constructor(init={}){this._values=new Map();if(init instanceof Headers){for(const [k,v] of init)this.append(k,v)}else if(Array.isArray(init)){for(const pair of init)this.append(pair[0],pair[1])}else if(init&&typeof init==="object"){for(const [k,v] of Object.entries(init))this.append(k,v)}}
-    append(k,v){k=String(k).toLowerCase();this._values.set(k,this._values.has(k)?this._values.get(k)+", "+String(v):String(v))}
-    set(k,v){this._values.set(String(k).toLowerCase(),String(v))}
+    _name(k){k=String(k).toLowerCase();if(!k||!/^[!#$%&'*+.\^_\`|~0-9a-z-]+$/.test(k))throw TypeError("Invalid header name");return k}
+    _value(v){v=String(v).trim();if(/[\r\n\0]/.test(v))throw TypeError("Invalid header value");return v}
+    append(k,v){k=this._name(k);v=this._value(v);this._values.set(k,this._values.has(k)?this._values.get(k)+", "+v:v)}
+    set(k,v){this._values.set(this._name(k),this._value(v))}
     get(k){return this._values.get(String(k).toLowerCase())??null}
     has(k){return this._values.has(String(k).toLowerCase())}
     delete(k){this._values.delete(String(k).toLowerCase())}
@@ -908,13 +1017,13 @@
     [Symbol.iterator](){return this.entries()}
   }
   globalThis.Headers=Headers;
-  function enqueueNetwork(url,method,resolve,reject,purpose="fetch"){
-    if(networkTotal>=16||networkPending.size>=8){reject(new TypeError("CatEngine network request limit exceeded"));return 0}
+  function enqueueNetwork(url,method,resolve,reject,purpose="fetch",options={}){
+    if(networkTotal>=64||networkPending.size>=8){reject(new TypeError("CatEngine network request limit exceeded"));return 0}
     let target;
     try{target=new URL(String(url),doc.baseURI).href}catch(error){reject(new TypeError("Invalid request URL"));return 0}
     if(target.length>8192){reject(new TypeError("Request URL is too long"));return 0}
     const id=++networkSerial;networkTotal++;
-    networkPending.set(id,{resolve,reject});networkQueue.push({id,url:target,method:String(method||"GET").toUpperCase(),purpose});
+    networkPending.set(id,{resolve,reject});networkQueue.push({id,url:target,method:String(method||"GET").toUpperCase(),purpose,...options});
     return id;
   }
   function scheduleInsertedScripts(node){
@@ -936,56 +1045,185 @@
       },failed,"script");
     }
   }
-  class PageResponse {
-    constructor(reply){this.ok=!!reply.ok;this.status=Number(reply.status)||0;this.statusText=this.status===200?"OK":this.status===204?"No Content":this.status?"HTTP Error":"";this.url=reply.url||"";this.type="basic";this.redirected=false;this.bodyUsed=false;this.headers=new Headers({"content-type":reply.content_type||""});this._body=String(reply.body||"")}
-    text(){this.bodyUsed=true;return Promise.resolve(this._body)}
-    json(){this.bodyUsed=true;return Promise.resolve().then(()=>JSON.parse(this._body))}
-    blob(){this.bodyUsed=true;return Promise.resolve({size:this._body.length,type:this.headers.get("content-type")||"",text:()=>Promise.resolve(this._body)})}
-    clone(){return new PageResponse({ok:this.ok,status:this.status,url:this.url,content_type:this.headers.get("content-type"),body:this._body})}
+  const utf8Encoder=new TextEncoder(),utf8Decoder=new TextDecoder();
+  function concatBytes(parts){
+    const size=parts.reduce((n,p)=>n+p.byteLength,0);if(size>16*1024*1024)throw RangeError("Body too large");
+    const result=new Uint8Array(size);let offset=0;
+    for(const part of parts){result.set(part,offset);offset+=part.byteLength}return result;
+  }
+  function bytesOf(value){
+    if(value instanceof Blob)return value._bytes.slice();
+    if(value instanceof ArrayBuffer)return new Uint8Array(value.slice(0));
+    if(ArrayBuffer.isView(value))return new Uint8Array(value.buffer,value.byteOffset,value.byteLength).slice();
+    return utf8Encoder.encode(String(value));
+  }
+  function toBase64(bytes){
+    let binary="";for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));return btoa(binary);
+  }
+  function fromBase64(value){return Uint8Array.from(atob(value),c=>c.charCodeAt(0))}
+  globalThis.Blob=class Blob{
+    constructor(parts=[],options={}){this._bytes=concatBytes(Array.from(parts,bytesOf));this.type=String(options.type||"").toLowerCase().replace(/[^ -~]/g,"")}
+    get size(){return this._bytes.length}
+    text(){return Promise.resolve(utf8Decoder.decode(this._bytes))}
+    arrayBuffer(){return Promise.resolve(this._bytes.slice().buffer)}
+    slice(start=0,end=this.size,type=""){return new Blob([this._bytes.slice(start,end)],{type})}
+  };
+  globalThis.File=class File extends Blob{
+    constructor(parts,name,options={}){super(parts,options);this.name=String(name);this.lastModified=Number(options.lastModified??Date.now())}
+  };
+  globalThis.FormData=class FormData{
+    constructor(form){this._entries=[];if(form)for(const field of form.querySelectorAll("input,select,textarea")){if(field.name&&!field.disabled&&(!["checkbox","radio"].includes(field.type)||field.checked)&&!["submit","button","file"].includes(field.type))this.append(field.name,field.value)}}
+    append(name,value,filename){this._entries.push([String(name),value instanceof Blob?(value instanceof File&&filename===undefined?value:new File([value],filename??"blob",{type:value.type})):String(value)])}
+    set(name,value,filename){this.delete(name);this.append(name,value,filename)}
+    delete(name){this._entries=this._entries.filter(([k])=>k!==String(name))}
+    get(name){return this._entries.find(([k])=>k===String(name))?.[1]??null}
+    getAll(name){return this._entries.filter(([k])=>k===String(name)).map(([,v])=>v)}
+    has(name){return this._entries.some(([k])=>k===String(name))}
+    *entries(){yield* this._entries} *keys(){for(const [k] of this)yield k} *values(){for(const [,v] of this)yield v}
+    [Symbol.iterator](){return this.entries()} forEach(fn,thisArg){for(const [k,v] of this)fn.call(thisArg,v,k,this)}
+  };
+  const blobUrls=new Map(),mediaUrls=new Map();
+  let blobUrlBytes=0;
+  class SourceBuffer extends Events{
+    constructor(source,mime){super();this._source=source;this._track=++mediaTrackSerial;this._mime=mime;this.updating=false;this.mode="segments";this.timestampOffset=0;this.appendWindowStart=0;this.appendWindowEnd=Infinity;mediaOps.push({op:"add",source:source._id,track:this._track,mime})}
+    get buffered(){return {length:0,start(){throw RangeError("No decoded ranges yet")},end(){throw RangeError("No decoded ranges yet")}}}
+    appendBuffer(input){
+      if(this.updating||this._source.readyState!=="open")throw new DOMException("Invalid source buffer state","InvalidStateError");
+      const bytes=bytesOf(input);
+      if(bytes.length>512*1024||mediaBytes+bytes.length>12*1024*1024||mediaOps.length>48)throw new DOMException("Media buffer quota","QuotaExceededError");
+      this.updating=true;mediaBytes+=bytes.length;this.dispatchEvent(new Event("updatestart"));
+      for(let i=0;i<bytes.length;i+=256*1024)mediaOps.push({op:"append",source:this._source._id,track:this._track,data:toBase64(bytes.subarray(i,i+256*1024))});
+      queueMicrotask(()=>{this.updating=false;this.dispatchEvent(new Event("update"));this.dispatchEvent(new Event("updateend"))});
+    }
+    abort(){this.updating=false;this.dispatchEvent(new Event("abort"));this.dispatchEvent(new Event("updateend"))}
+    remove(){throw new DOMException("Removing decoded ranges is not yet supported","NotSupportedError")}
+  }
+  globalThis.SourceBuffer=SourceBuffer;
+  globalThis.MediaSource=class MediaSource extends Events{
+    constructor(){super();if(mediaSerial>=4)throw RangeError("Media source limit");this._id=++mediaSerial;this.readyState="closed";this.sourceBuffers=new NodeList();this.activeSourceBuffers=this.sourceBuffers;this.duration=NaN}
+    static isTypeSupported(type){return /^(video|audio)\/(mp4|webm)(;|$)/i.test(String(type))}
+    addSourceBuffer(type){type=String(type);if(this.readyState!=="open")throw new DOMException("MediaSource is closed","InvalidStateError");if(!MediaSource.isTypeSupported(type)||this.sourceBuffers.length>=4)throw new DOMException("Unsupported media type","NotSupportedError");
+      const buffer=new SourceBuffer(this,type);this.sourceBuffers.push(buffer);return buffer}
+    endOfStream(){if(this.readyState!=="open"||this.sourceBuffers.some(buffer=>buffer.updating))throw new DOMException("Invalid source state","InvalidStateError");
+      this.readyState="ended";mediaOps.push({op:"end",source:this._id});this.dispatchEvent(new Event("sourceended"))}
+  };
+  function attachMediaSource(element,url){
+    const source=mediaUrls.get(String(url));if(!source)return;
+    element._mediaSource=source;
+    if(source.readyState==="closed"){source.readyState="open";queueMicrotask(()=>source.dispatchEvent(new Event("sourceopen")))}
+  }
+  URL.createObjectURL=object=>{
+    const url="blob:"+location.origin+"/"+crypto.randomUUID();
+    if(object instanceof MediaSource){mediaUrls.set(url,object);return url}
+    if(!(object instanceof Blob))throw TypeError("Expected Blob or MediaSource");
+    if(blobUrls.size>=64||blobUrlBytes+object.size>2*1024*1024)throw RangeError("Object URL storage limit");
+    blobUrls.set(url,object);blobUrlBytes+=object.size;return url;
+  };
+  URL.revokeObjectURL=url=>{url=String(url);const blob=blobUrls.get(url);if(blob){blobUrlBytes-=blob.size;blobUrls.delete(url)}mediaUrls.delete(url)};
+  function encodeBody(body,headers){
+    if(body===null||body===undefined)return new Uint8Array();
+    let type="",bytes;
+    if(body instanceof FormData){
+      const boundary="----Meow"+crypto.randomUUID(),parts=[];
+      const quote=value=>String(value).replace(/\r/g,"%0D").replace(/\n/g,"%0A").replace(/"/g,"%22");
+      for(const [name,value] of body){
+        let disposition='--'+boundary+'\r\nContent-Disposition: form-data; name="'+quote(name)+'"';
+        if(value instanceof Blob)disposition+='; filename="'+quote(value.name||"blob")+'"\r\nContent-Type: '+(value.type||"application/octet-stream");
+        parts.push(utf8Encoder.encode(disposition+"\r\n\r\n"),bytesOf(value),utf8Encoder.encode("\r\n"));
+      }
+      parts.push(utf8Encoder.encode("--"+boundary+"--\r\n"));
+      bytes=concatBytes(parts);type="multipart/form-data; boundary="+boundary;
+    }else{bytes=bytesOf(body);if(body instanceof URLSearchParams)type="application/x-www-form-urlencoded;charset=UTF-8";else if(body instanceof Blob)type=body.type;else if(typeof body==="string")type="text/plain;charset=UTF-8";}
+    if(type&&!headers.has("content-type"))headers.set("content-type",type);
+    return bytes;
+  }
+  function consume(object,fn){
+    if(object.bodyUsed)return Promise.reject(TypeError("Body already consumed"));
+    object.bodyUsed=true;return Promise.resolve().then(()=>fn(object._bytes));
+  }
+  class BodyMethods{
+    text(){return consume(this,bytes=>utf8Decoder.decode(bytes))}
+    json(){return this.text().then(JSON.parse)}
+    arrayBuffer(){return consume(this,bytes=>bytes.slice().buffer)}
+    bytes(){return consume(this,bytes=>bytes.slice())}
+    blob(){return consume(this,bytes=>new Blob([bytes],{type:this.headers.get("content-type")||""}))}
+  }
+  class PageResponse extends BodyMethods{
+    constructor(body=null,init={}){
+      super();this.status=Number(init.status??200);this.statusText=String(init.statusText||"");this.headers=new Headers(init.headers||{});
+      this._bytes=encodeBody(body,this.headers);this.bodyUsed=false;this.url="";this.type="default";this.redirected=false;
+    }
+    get ok(){return this.status>=200&&this.status<300}
+    static fromReply(reply){
+      const response=new PageResponse(null,{status:Number(reply.status)||0,headers:reply.headers||{"content-type":reply.content_type||""}});
+      response._bytes=reply.body_base64!==undefined?fromBase64(reply.body_base64):utf8Encoder.encode(String(reply.body||""));
+      response.url=reply.url||"";response.type=reply.response_type||"basic";response.redirected=!!reply.redirected;
+      response.statusText=response.status===200?"OK":response.status===204?"No Content":"";return response;
+    }
+    clone(){if(this.bodyUsed)throw TypeError("Body already consumed");const copy=new PageResponse(this._bytes,{status:this.status,statusText:this.statusText,headers:this.headers});copy.url=this.url;copy.type=this.type;copy.redirected=this.redirected;return copy}
   }
   globalThis.Response=PageResponse;
-  globalThis.Request=class Request {
+  globalThis.Request=class Request extends BodyMethods{
     constructor(input,init={}){
-      const source=input instanceof Request?input:null;
+      super();const source=input instanceof Request?input:null;
       this.url=new URL(source?source.url:String(input),doc.baseURI).href;
       this.method=String(init.method||source?.method||"GET").toUpperCase();
       this.headers=new Headers(init.headers||source?.headers||{});
       this.credentials=init.credentials||source?.credentials||"same-origin";
-      this.mode=init.mode||source?.mode||"same-origin";
+      this.mode=init.mode||source?.mode||"cors";
       this.signal=init.signal||source?.signal||null;
+      this._bytes=init.body!==undefined?encodeBody(init.body,this.headers):source?source._bytes.slice():new Uint8Array();
+      if(["GET","HEAD"].includes(this.method)&&this._bytes.length)throw TypeError("GET/HEAD cannot have a body");
+      if(this._bytes.length>256*1024)throw RangeError("Request body too large");
+      this.bodyUsed=false;
     }
-    clone(){return new Request(this)}
+    clone(){if(this.bodyUsed)throw TypeError("Body already consumed");return new Request(this)}
   };
+  function requestOptions(request){
+    return {mode:request.mode,credentials:request.credentials,headers:[...request.headers],body_base64:toBase64(request._bytes)};
+  }
+  function cancelNetwork(id){networkPending.delete(id);const index=networkQueue.findIndex(item=>item.id===id);if(index>=0)networkQueue.splice(index,1)}
   globalThis.fetch=(input,init={})=>new Promise((resolve,reject)=>{
     let request;
     try{request=input instanceof Request&&!Object.keys(init).length?input:new Request(input,init)}catch(error){reject(error);return}
-    if(request.method!=="GET"){reject(new TypeError("CatEngine currently supports GET requests only"));return}
-    if(request.signal?.aborted){reject(new TypeError("The operation was aborted"));return}
-    enqueueNetwork(request.url,request.method,(reply)=>resolve(new PageResponse(reply)),reject);
+    if(request.bodyUsed){reject(TypeError("Body already consumed"));return}
+    if(request.signal?.aborted){reject(new DOMException("The operation was aborted","AbortError"));return}
+    if(request._bytes.length)request.bodyUsed=true;
+    const id=enqueueNetwork(request.url,request.method,reply=>resolve(PageResponse.fromReply(reply)),reject,"fetch",requestOptions(request));
+    if(id&&request.signal)request.signal.addEventListener("abort",()=>{if(networkPending.has(id)){cancelNetwork(id);reject(new DOMException("The operation was aborted","AbortError"))}},{once:true});
   });
   globalThis.XMLHttpRequest=class XMLHttpRequest extends Events {
     constructor(){super();this.readyState=0;this.status=0;this.statusText="";this.responseText="";this.response=null;this.responseType="";this.timeout=0;this.withCredentials=false;this._method="GET";this._url="";this._headers=new Headers();this._responseHeaders=new Headers();this._requestId=0;this._sent=false}
-    open(method,url,async=true){if(async===false)throw new TypeError("Synchronous XHR is disabled in CatEngine");this._method=String(method||"GET").toUpperCase();if(this._method!=="GET")throw new TypeError("CatEngine currently supports GET requests only");this._url=new URL(String(url),doc.baseURI).href;this._sent=false;this.readyState=1;this.dispatchEvent(new Event("readystatechange"))}
-    setRequestHeader(name,value){if(this.readyState!==1||this._sent)throw new Error("InvalidStateError");this._headers.append(name,value)}
+    open(method,url,async=true){if(async===false)throw TypeError("Synchronous XHR is disabled in CatEngine");if(this._requestId)cancelNetwork(this._requestId);this._method=String(method||"GET").toUpperCase();this._url=new URL(String(url),doc.baseURI).href;this._headers=new Headers();this._sent=false;this.readyState=1;this.dispatchEvent(new Event("readystatechange"))}
+    setRequestHeader(name,value){if(this.readyState!==1||this._sent)throw new DOMException("Invalid state","InvalidStateError");this._headers.append(name,value)}
     getResponseHeader(name){return this.readyState<2?null:this._responseHeaders.get(name)}
     getAllResponseHeaders(){let out="";this._responseHeaders.forEach((v,k)=>{out+=k+": "+v+"\r\n"});return out}
-    send(){if(this.readyState!==1||this._sent)throw new Error("InvalidStateError");this._sent=true;this._requestId=enqueueNetwork(this._url,this._method,reply=>{
-      this.status=Number(reply.status)||0;this.statusText=this.status===200?"OK":this.status?"HTTP Error":"";this.responseURL=reply.url||"";this.responseText=String(reply.body||"");this._responseHeaders=new Headers({"content-type":reply.content_type||""});
-      this.readyState=2;this.dispatchEvent(new Event("readystatechange"));
-      this.readyState=3;this.dispatchEvent(new Event("readystatechange"));
-      this.response=this.responseType==="json"?(reply.status?(()=>{try{return JSON.parse(this.responseText)}catch{return null}})():null):this.responseText;
-      this.readyState=4;this.dispatchEvent(new Event("readystatechange"));
-      if(this.status)this.dispatchEvent(new Event("load"));else this.dispatchEvent(new Event("error"));
-      this.dispatchEvent(new Event("loadend"));
-    },error=>{this.status=0;this.readyState=4;this.dispatchEvent(new Event("readystatechange"));this.dispatchEvent(new Event("error"));this.dispatchEvent(new Event("loadend"))})}
-    abort(){if(this._requestId)networkPending.delete(this._requestId);this._requestId=0;this.readyState=0;this.status=0;this.dispatchEvent(new Event("abort"))}
+    send(body=null){
+      if(this.readyState!==1||this._sent)throw new DOMException("Invalid state","InvalidStateError");
+      const request=new Request(this._url,{method:this._method,headers:this._headers,body:["GET","HEAD"].includes(this._method)?null:body,credentials:this.withCredentials?"include":"same-origin"});
+      this._sent=true;
+      const done=event=>{clearTimeout(this._timeoutId);this._requestId=0;this.readyState=4;this.dispatchEvent(new Event("readystatechange"));this.dispatchEvent(new Event(event));this.dispatchEvent(new Event("loadend"))};
+      this._requestId=enqueueNetwork(this._url,this._method,reply=>{
+        const response=PageResponse.fromReply(reply);this.status=response.status;this.statusText=response.statusText;this.responseURL=response.url;this._responseHeaders=response.headers;
+        this.readyState=2;this.dispatchEvent(new Event("readystatechange"));
+        this.readyState=3;this.dispatchEvent(new Event("readystatechange"));
+        const text=utf8Decoder.decode(response._bytes);this.responseText=text;
+        if(this.responseType==="json"){try{this.response=JSON.parse(text)}catch{this.response=null}}
+        else if(this.responseType==="arraybuffer")this.response=response._bytes.slice().buffer;
+        else if(this.responseType==="blob")this.response=new Blob([response._bytes],{type:response.headers.get("content-type")||""});
+        else this.response=text;
+        done("load");
+      },()=>{this.status=0;done("error")},"fetch",requestOptions(request));
+      if(this.timeout>0&&this._requestId)this._timeoutId=setTimeout(()=>{if(this._requestId){cancelNetwork(this._requestId);this.status=0;done("timeout")}},this.timeout);
+    }
+    abort(){if(this._requestId){cancelNetwork(this._requestId);this._requestId=0;clearTimeout(this._timeoutId);this.status=0;this.readyState=4;this.dispatchEvent(new Event("readystatechange"));this.dispatchEvent(new Event("abort"));this.dispatchEvent(new Event("loadend"))}this.readyState=0}
     overrideMimeType(){}
   };
   function completeNetwork(payload){
     let replies;try{replies=JSON.parse(String(payload||"[]"))}catch(error){log("Network response",error?.message||error);return}
     if(!Array.isArray(replies))return;
     for(const reply of replies){const pending=networkPending.get(Number(reply.id));if(!pending)continue;networkPending.delete(Number(reply.id));
-      if(!reply.status){pending.reject(new TypeError(String(reply.error||"Network request failed")))}else pending.resolve(reply);
+      if(!reply.status&&reply.response_type!=="opaque"){pending.reject(new TypeError(String(reply.error||"Network request failed")))}else pending.resolve(reply);
     }
   }
   globalThis.scrollX=0;globalThis.scrollY=0;globalThis.scrollTo=globalThis.scroll=()=>{};
@@ -1028,22 +1266,41 @@
   globalThis.isSecureContext=location.protocol==="https:";
   function pack(root){
     const result={tag:root.localName,attrs:Object.assign(Object.create(null),root.attrs),children:[]};
-    const pending=[[root,result,0]];let count=1,truncated=false;
+    const pending=[[root,result,0,null]];let count=1,truncated=false;
     while(pending.length){
-      const [el,snapshot,depth]=pending.pop();
+      const [el,snapshot,depth,context]=pending.pop();
       if(depth>=38){if(el.childNodes.length)truncated=true;continue}
       delete snapshot.attrs["data-meow-event"];
       if(el.localName==="button"){const id=ids.get(el);activeButtons.set(id,el);snapshot.attrs["data-meow-event"]=String(id)}
       // Script text is never consumed by the native layout tree. Keeping it in
       // worker memory only avoids copying large bundles on every frame.
       if(el.localName==="script")continue;
-      for(const child of el.childNodes){
+      delete snapshot.attrs["data-meow-shadow-host"];delete snapshot.attrs["data-meow-shadow-style"];delete snapshot.attrs["data-meow-media-source"];
+      if(el instanceof HTMLMediaElement){const source=el._mediaSource||mediaUrls.get(snapshot.attrs.src);if(source)snapshot.attrs["data-meow-media-source"]=String(source._id);}
+
+      for(const attr of ["src","poster"]){
+        const blob=blobUrls.get(snapshot.attrs[attr]);
+        if(blob&&blob.size<=128*1024&&/^image\/(png|jpeg|gif|webp|svg\+xml)$/.test(blob.type))snapshot.attrs[attr]="data:"+blob.type+";base64,"+toBase64(blob._bytes);
+      }
+      const shadow=shadowRoots.get(el);
+      let children=el.childNodes,shadowContext=context;
+      if(shadow){
+        const id=String(ids.get(el));snapshot.attrs["data-meow-shadow-host"]=id;
+        shadowContext={host:el,id,assigned:new Set()};children=shadow.childNodes;
+      }
+      if(el.localName==="style"&&context)snapshot.attrs["data-meow-shadow-style"]=context.id;
+      if(el.localName==="slot"&&context){
+        const name=el.getAttribute("name")||"";
+        const slotted=context.host.childNodes.filter(child=>!context.assigned.has(child)&&(child instanceof Element?child.getAttribute("slot")||"":"")===name);
+        if(slotted.length){for(const child of slotted)context.assigned.add(child);children=slotted;shadowContext=null}
+      }
+      for(const child of children){
         if(child instanceof Comment)continue;
         if(child instanceof Text){snapshot.children.push({Text:child.data});continue}
         if(count>=30000){truncated=true;continue}
         count++;
         const next={tag:child.localName,attrs:Object.assign(Object.create(null),child.attrs),children:[]};
-        snapshot.children.push({Element:next});pending.push([child,next,depth+1]);
+        snapshot.children.push({Element:next});pending.push([child,next,depth+1,shadowContext]);
       }
     }
     if(truncated&&logs.at(-1)!=="DOM: nested or oversized branch omitted")log("DOM: nested or oversized branch omitted");
@@ -1065,7 +1322,7 @@
     else if(action===-8){return !!pendingNavigation&&["visit","replace","reload"].includes(pendingNavigation.kind)}
     else {
       activeButtons=new Map();
-      const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),cookie_writes:cookieWrites.splice(0,32),document_url:locationParts.href};
+      const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),media_ops:mediaOps.splice(0,4),cookie_writes:cookieWrites.splice(0,32),document_url:locationParts.href};
       if(pendingNavigation){snapshot.navigation=pendingNavigation;pendingNavigation=null}
       return stringify(snapshot);
     }

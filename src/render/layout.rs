@@ -617,7 +617,7 @@ impl Builder {
             "video"|"audio"=>{
                 self.flush();
                 let video=tag=="video";
-                let source=el.attr("src").and_then(|raw|net::resolve_resource(&self.base,raw)).or_else(||el.children.iter().find_map(|node|{
+                let source=el.attr("data-meow-media-source").and_then(|value|value.parse::<u32>().ok()).filter(|id|*id>0).map(|id|format!("meow-media:{id}")).or_else(||el.attr("src").and_then(|raw|net::resolve_resource(&self.base,raw))).or_else(||el.children.iter().find_map(|node|{
                     if let Node::Element(child)=node
                         && child.tag=="source"
                         && let Some(raw)=child.attr("src")
@@ -687,6 +687,14 @@ impl Builder {
                     if centered {st.align=1;}
                 }
                 if let Some(kind) = form(el, &self.base, &self.page.url,&mut self.sheet,&st,path) {
+                    if let Kind::Form{fields,buttons,rows,..}=&kind{
+                        for style in fields.iter().map(|f|&f.style).chain(buttons.iter().map(|b|&b.style)).chain(rows.iter().map(|r|&r.style)){
+                            for layer in &style.backgrounds{
+                                if let crate::css::background::Image::Url(url)=&layer.image
+                                    &&self.page.images.len()<48&&!self.page.images.contains(url){self.page.images.push(url.clone())}
+                            }
+                        }
+                    }
                     self.blocks.push(Block {
                         kind,
                         style: st,
@@ -774,7 +782,7 @@ fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,p
             "button"=>{
                 if !hidden&&el.attr("type").unwrap_or("submit").eq_ignore_ascii_case("submit"){
                     let label=el.text();let label=if label.trim().is_empty(){"Search".into()}else{label};
-                    buttons.push(SubmitButton{key,value,label});
+                    buttons.push(SubmitButton{key,value,label,style:style.clone(),icon_only:false});
                 }
                 return;
             }
@@ -782,7 +790,10 @@ fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,p
                 match el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(){
                     "submit"|"image"=>{
                         let label=if value.is_empty(){el.attr("alt").unwrap_or("Search").to_owned()}else{value.clone()};
-                        if !hidden{buttons.push(SubmitButton{key,value,label});}return;
+                        if !hidden{
+                            let icon_only=value.is_empty()&&(!style.backgrounds.is_empty()||el.attr("value")==Some(""));
+                            buttons.push(SubmitButton{key,value,label,style:style.clone(),icon_only});
+                        }return;
                     }
                     "button"|"reset"=>return,
                     "checkbox"=>{if el.attr("value").is_none(){value="on".into()}FieldControl::Checkbox}
@@ -812,6 +823,7 @@ fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,p
             }
         };
         let width=style.box_model.width.filter(|v|v.fraction==0.).map(|value|value.px).or_else(||el.attr("size").and_then(|v|v.parse::<f32>().ok()).map(|v|(v*8.+16.).clamp(80.,720.)))
+            .or_else(||parent.box_model.width.filter(|v|v.fraction==0.).map(|v|v.px))
             .unwrap_or(if key=="q"{420.}else{200.});
         fields.push(Field{key,hint,value,hidden,required,control,checked:el.attr("checked").is_some(),edited:false,width,style});
     }
@@ -836,7 +848,7 @@ fn form(el: &Element, base: &str, url: &str,sheet:&mut Sheet,form_style:&Style,p
     }
     if fields.iter().all(|f|f.hidden)&&buttons.is_empty(){return None}
     if buttons.is_empty()&&fields.iter().any(|f|!f.hidden){
-        buttons.push(SubmitButton{key:String::new(),value:String::new(),label:"Search".into()});
+        buttons.push(SubmitButton{key:String::new(),value:String::new(),label:"Search".into(),style:Style::default(),icon_only:false});
         if start.0==fields.len()&&let Some(row)=rows.last_mut(){row.buttons.end=buttons.len();start.1=buttons.len();}
     }
     if start.0!=fields.len()||start.1!=buttons.len(){
@@ -943,7 +955,7 @@ fn collect(url:&str,doc:Element,mut fetch:impl FnMut(&str)->Option<String>)->Pag
     doc.visit_active(&mut |element|{
         if sources.len()>=64{return}
         let media=element.attr("media").unwrap_or("").to_owned();
-        if element.tag=="style"{sources.push((media,Some(element.text()),base.clone()));}
+        if element.tag=="style"{let text=element.text();let css=element.attr("data-meow-shadow-style").map_or(text.clone(),|id|crate::css::scope_shadow_styles(&text,id));sources.push((media,Some(css),base.clone()));}
         else if element.tag=="link"&&links<24&&element.attr("rel").is_some_and(|v|v.split_ascii_whitespace().any(|r|r.eq_ignore_ascii_case("stylesheet"))){
             if let Some(url)=element.attr("href").and_then(|value|net::resolve_resource(&base,value)){
                 links+=1;sources.push((media,None,url));
@@ -1056,7 +1068,7 @@ pub fn reflow(page:&mut Page,viewport:crate::css::Viewport){
     if page.viewport==viewport{return}
     if let Some(input)=page.style_input.clone(){
         let mut new=build_input(&page.url,input,viewport);
-        new.source=page.source.take();new.scripts_blocked=page.scripts_blocked;new.media_csp=std::mem::take(&mut page.media_csp);
+        new.source=page.source.take();new.scripts_blocked=page.scripts_blocked;new.media_csp=std::mem::take(&mut page.media_csp);new.media_assets=page.media_assets.clone();
         preserve_form_values(page,&mut new,false);
         *page=new;
     } else{page.viewport=viewport;}

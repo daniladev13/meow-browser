@@ -12,6 +12,12 @@ use url::Url;
 const RELEASE_API: &str = "https://api.github.com/repos/daniladev13/meow-browser/releases/latest";
 const DOWNLOAD_LIMIT: u64 = 128 * 1024 * 1024;
 const RELEASE_BODY_LIMIT: u64 = 256 * 1024;
+const NEWS_LIMIT: u64 = 128 * 1024;
+
+#[derive(serde::Serialize)]
+pub struct ReleaseNews {
+    pub html: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -170,6 +176,59 @@ pub fn check_latest() -> Result<Check, String> {
         .read_to_vec()
         .map_err(|error| format!("Could not read the GitHub release response: {error}"))?;
     parse_release(&body, env!("CARGO_PKG_VERSION"))
+}
+
+/// Fetch only the installed version's localized, verified release asset.
+pub fn release_news(lang: &str) -> Result<ReleaseNews, String> {
+    match download_release_news(lang) {
+        Ok(news) => Ok(news),
+        Err(error) => {
+            let html = match lang {
+                "ru" => include_str!("../../release-notes/whats-new.ru.html"),
+                "en" => include_str!("../../release-notes/whats-new.en.html"),
+                _ => return Err(error),
+            };
+            let marker = format!("data-version=\"{}\"", env!("CARGO_PKG_VERSION"));
+            if html.contains(&marker) { Ok(ReleaseNews { html: html.to_owned() }) } else { Err(error) }
+        }
+    }
+}
+
+fn download_release_news(lang: &str) -> Result<ReleaseNews, String> {
+    let name = match lang {
+        "ru" => "whats-new.ru.html",
+        "en" => "whats-new.en.html",
+        _ => return Err("Unsupported release notes language".into()),
+    };
+    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let api = format!("https://api.github.com/repos/daniladev13/meow-browser/releases/tags/{tag}");
+    let response = agent(20).get(&api)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("MeowBrowser/", env!("CARGO_PKG_VERSION")))
+        .call().map_err(|e| format!("Could not read release: {e}"))?;
+    let body = response.into_body().with_config().limit(RELEASE_BODY_LIMIT).read_to_vec()
+        .map_err(|e| e.to_string())?;
+    let release: ApiRelease = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    if release.draft || release.prerelease || release.tag_name != tag {
+        return Err("Unexpected release".into());
+    }
+    let asset = release.assets.into_iter().find(|asset| asset.name == name)
+        .ok_or_else(|| "Localized release highlights are unavailable".to_string())?;
+    let expected = format!("https://github.com/daniladev13/meow-browser/releases/download/{tag}/{name}");
+    if asset.browser_download_url != expected || asset.size == 0 || asset.size > NEWS_LIMIT {
+        return Err("Invalid release highlights asset".into());
+    }
+    let digest = asset.digest.ok_or("Release highlights have no SHA-256 digest")?;
+    let response = agent(30).get(&expected)
+        .header("User-Agent", concat!("MeowBrowser/", env!("CARGO_PKG_VERSION")))
+        .call().map_err(|e| e.to_string())?;
+    let bytes = response.into_body().with_config().limit(NEWS_LIMIT).read_to_vec()
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != asset.size || !digest_matches(&Sha256::digest(&bytes), &digest) {
+        return Err("Release highlights failed integrity verification".into());
+    }
+    let html = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    Ok(ReleaseNews { html })
 }
 
 pub fn download(

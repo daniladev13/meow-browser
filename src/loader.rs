@@ -206,7 +206,6 @@ impl Job {
                 if !matches!(kind.as_str(), "" | "text/javascript" | "application/javascript") { return; }
                 let Some(raw) = element.attr("src") else { return; };
                 has_external_script = true;
-                if element.attr("integrity").is_some() { return; }
                 let Some(url) = net::resolve_resource(&resource_base, raw) else { return; };
                 if crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &url, element)
                     && !script_urls.iter().any(|(existing, _)| existing == &url)
@@ -231,7 +230,9 @@ impl Job {
                             | "application/x-javascript" | "text/x-javascript");
                     // Never feed an HTTP error/challenge HTML document to QuickJS
                     // just because the server mislabeled it as text/*.
-                    if (200..300).contains(&resource.status) && executable_mime {
+                    if (200..300).contains(&resource.status) && executable_mime
+                        && crate::javascript::integrity_matches(element.attr("integrity"),&resource.bytes)
+                        && (element.attr("integrity").is_none()||url::Url::parse(&res.url).ok().zip(url::Url::parse(&resource.url).ok()).is_some_and(|(a,b)|a.origin()==b.origin())) {
                         let code = resource.text();
                         if script_bytes + code.len() <= 6 * 1024 * 1024 {
                             script_bytes += code.len();
@@ -243,10 +244,12 @@ impl Job {
                     }
                 }
             }
+            let policies=crate::javascript::policies_for(&document,&res.csp);
+            js.modules=crate::javascript::modules::load_graph(&document,&res.url,&resource_base,&policies,(6*1024*1024usize).saturating_sub(script_bytes),||self.stopped()||start.elapsed().as_secs()>30);
             if (has_inline && !inline_allowed) || (has_external_script && js.scripts.is_empty()) {
                 page.scripts_blocked = true;
             }
-            if inline_allowed || !js.scripts.is_empty() {
+            if inline_allowed || !js.scripts.is_empty() || !js.modules.roots.is_empty() {
                 js.html = html;
                 js.base_url = res.url.clone();
                 js.csp = res.csp;

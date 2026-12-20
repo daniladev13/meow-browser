@@ -78,6 +78,7 @@ enum Ev {
     UpdateChecked(Result<updater::Check, String>, bool),
     UpdateProgress(u64, u64),
     UpdateDownloaded(Result<PathBuf, String>, bool),
+    UpdateNews(String, Result<updater::ReleaseNews, String>),
 }
 
 struct CatEngineHost {
@@ -364,7 +365,7 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
         .header("Cache-Control", "no-store")
         .header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' meow: http://meow.localhost https: data:; media-src https: http:; object-src 'none'; base-uri 'none'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' meow: http://meow.localhost https: data:; media-src https: http: blob:; object-src 'none'; base-uri 'none'",
         )
         .body(body)
         .expect("response")
@@ -1709,6 +1710,19 @@ impl App {
             }
             return;
         }
+        if from.is_none() && cmd == "update-news" {
+            let Some(lang @ ("en" | "ru")) = msg["lang"].as_str() else { return; };
+            let lang = lang.to_owned();
+            let proxy = self.proxy.clone();
+            let worker_lang = lang.clone();
+            if let Err(error) = std::thread::Builder::new().name("meow-update-news".into()).spawn(move || {
+                let result = updater::release_news(&worker_lang);
+                let _ = proxy.send_event(Ev::UpdateNews(worker_lang, result));
+            }) {
+                self.update_message(serde_json::json!({"type":"news", "lang":lang, "error":error.to_string()}));
+            }
+            return;
+        }
         let id_arg = msg["id"].as_u64().map(|v| v as u32);
         if from.is_none() && cmd == "ui-show" {
             let Some(ui_id) = msg["id"].as_u64() else {
@@ -2093,6 +2107,13 @@ impl App {
                     "downloaded": downloaded,
                     "total": total
                 }));
+            }
+            Ev::UpdateNews(lang, result) => {
+                let message = match result {
+                    Ok(news) => serde_json::json!({"type":"news", "lang":lang, "html":news.html}),
+                    Err(error) => serde_json::json!({"type":"news", "lang":lang, "error":error}),
+                };
+                self.update_message(message);
             }
             Ev::UpdateDownloaded(result, canceled) => {
                 self.update_cancel = None;

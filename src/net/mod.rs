@@ -1,6 +1,7 @@
 //! One connection pool. Redirects are followed explicitly so every hop is checked.
 pub mod cache;
 pub mod cookies;
+pub mod fetch_api;
 use crate::adblock;
 use encoding_rs::{Encoding, UTF_8};
 use std::sync::Arc;

@@ -146,6 +146,13 @@ fn grid_rows(style:&Style,kids:&[Block],columns:usize)->Vec<Vec<(usize,usize,usi
 }
 
 fn draw_border(ui: &egui::Ui, rect: egui::Rect, style: &Style) {
+    if style.radius>0.&&style.border_width.iter().all(|v|*v==style.border_width[0])
+        &&style.border_color.iter().all(|v|*v==style.border_color[0]){
+        if style.border_width[0]>0.{
+            ui.painter().rect_stroke(rect,style.radius,egui::Stroke::new(style.border_width[0],style.border_color[0].or(style.fg).unwrap_or(Color32::BLACK)),egui::StrokeKind::Inside);
+        }
+        return;
+    }
     let edges=[
         (egui::pos2(rect.left(),rect.top()),egui::pos2(rect.right(),rect.top())),
         (egui::pos2(rect.right(),rect.top()),egui::pos2(rect.right(),rect.bottom())),
@@ -281,6 +288,51 @@ fn background_shapes(rect:egui::Rect,layers:&[crate::css::background::Layer],tex
     }
     shapes
 }
+fn author_control(style:&Style)->bool{
+    style.appearance_none||style.author_background||style.author_border||style.radius>0.||style.shadow!=egui::epaint::Shadow::NONE
+}
+fn paint_control_background(ui:&egui::Ui,slot:egui::layers::ShapeIdx,rect:egui::Rect,style:&Style,textures:&HashMap<String,TextureHandle>){
+    let mut shapes=Vec::new();
+    if style.shadow!=egui::epaint::Shadow::NONE{
+        shapes.push(egui::Shape::Rect(style.shadow.as_shape(rect,style.radius)));
+    }
+    if let Some(color)=style.bg{shapes.push(egui::Shape::rect_filled(rect,style.radius,color));}
+    shapes.extend(background_shapes(rect,&style.backgrounds,textures,ui.ctx().viewport_rect()));
+    ui.painter().set(slot,egui::Shape::Vec(shapes));
+    draw_border(ui,rect,style);
+}
+fn control_size(style:&Style,available:f32,height_reference:f32,default_width:f32,default_height:f32)->egui::Vec2{
+    let metrics=crate::css::geometry::box_metrics(style,available);
+    let width=if style.box_model.width.is_some()||style.box_model.min_width.is_some()||style.box_model.max_width.is_some(){
+        metrics.content_width+metrics.padding[1]+metrics.padding[3]+metrics.border[1]+metrics.border[3]
+    }else{default_width+metrics.padding[1]+metrics.padding[3]+metrics.border[1]+metrics.border[3]};
+    let extra=metrics.padding[0]+metrics.padding[2]+metrics.border[0]+metrics.border[2];
+    let height=style.box_model.height.map(|value|value.resolve(height_reference)+(if style.box_model.border_box{0.}else{extra})).unwrap_or(default_height+extra);
+    egui::vec2(width.clamp(1.,available.max(1.)),height.max(metrics.min_height+extra).clamp(1.,900.))
+}
+fn control_button(ui:&mut egui::Ui,button:&SubmitButton,enabled:bool,available:f32,row_height:f32,textures:&HashMap<String,TextureHandle>)->egui::Response{
+    let style=&button.style;
+    let custom=author_control(style);
+    let font=style.size.unwrap_or(14.);
+    let label_width=ui.fonts_mut(|fonts|fonts.layout_no_wrap(button.label.clone(),egui::FontId::proportional(font),Color32::BLACK).size().x);
+    let size=control_size(style,available,row_height,if button.icon_only{font}else{label_width+16.},font*1.4);
+    let has_image=button.icon_only&&style.backgrounds.iter().any(|layer|matches!(&layer.image,crate::css::background::Image::Url(url) if textures.contains_key(url)));
+    let search_icon=button.icon_only&&!has_image&&button.label.eq_ignore_ascii_case("search");
+    let label=if button.icon_only{""}else{&button.label};
+    let slot=custom.then(||ui.painter().add(egui::Shape::Noop));
+    let mut widget=egui::Button::new(egui::RichText::new(label).size(font).color(style.fg.unwrap_or(Color32::BLACK))).min_size(size);
+    if custom{widget=widget.frame(false);}
+    let response=ui.add_enabled(enabled,widget).on_hover_text(&button.label);
+    if let Some(slot)=slot{paint_control_background(ui,slot,response.rect,style,textures);}
+    if search_icon{
+        let center=response.rect.center()-egui::vec2(1.5,1.5);
+        let stroke=egui::Stroke::new(1.75,style.fg.unwrap_or(Color32::GRAY));
+        ui.painter().circle_stroke(center,6.0,stroke);
+        ui.painter().line_segment([center+egui::vec2(4.,4.),center+egui::vec2(8.,8.)],stroke);
+    }
+    response
+}
+
 fn rich_run(run:&Run)->RichText{
     let style=&run.style;
     let size=style.size.unwrap_or(16.);
@@ -403,7 +455,7 @@ impl View<'_> {
                             let mut background_slot=None;
                             let response=ui.vertical(|ui| {egui::Frame::new()
                                 .fill(s.bg.unwrap_or(Color32::TRANSPARENT))
-                                .corner_radius(s.radius).show(ui,|ui|{
+                                .corner_radius(s.radius).shadow(s.shadow).show(ui,|ui|{
                                     if !s.backgrounds.is_empty(){let painter=ui.painter().clone();let slot=painter.add(egui::Shape::Noop);background_slot=Some((painter,slot));}
                                     let spacing=ui.spacing().item_spacing;
                                     ui.spacing_mut().item_spacing=egui::Vec2::ZERO;
@@ -628,6 +680,7 @@ impl View<'_> {
                                     egui::Frame::new()
                                         .fill(s.bg.unwrap_or(Color32::TRANSPARENT))
                                         .corner_radius(s.radius)
+                                        .shadow(s.shadow)
                                         .show(container,|frame|{
                                             if !s.backgrounds.is_empty(){
                                                 let painter=frame.painter().clone();
@@ -657,11 +710,15 @@ impl View<'_> {
                                                                 let row_width=metrics.content_width;
                                                                 let row_height=metrics.fixed_height.unwrap_or(20.).max(20.);
                                                                 let styled_row=row.style.border_width.iter().any(|v|*v>0.)||row.style.bg.is_some();
-                                                                let reserve=if row.buttons.is_empty(){0.}else{68.};
+                                                                let reserve=buttons.iter().enumerate().filter(|(i,button)|row.buttons.contains(i)&&!matches!(button.style.position,Position::Absolute|Position::Fixed)).map(|(_,button)|{
+                                                                    let size=button.style.size.unwrap_or(14.);
+                                                                    button.style.box_model.width.map(|v|v.resolve(row_width)).unwrap_or(button.label.chars().count() as f32*size*0.55+16.)
+                                                                }).sum::<f32>().min(row_width*0.6);
                                                                 ui.add_space(metrics.margin[0]);
                                                                 let rect=ui.push_id(row_index,|ui|egui::Frame::new()
                                                                     .fill(row.style.bg.unwrap_or(Color32::TRANSPARENT))
                                                                     .corner_radius(row.style.radius)
+                                                                    .shadow(row.style.shadow)
                                                                     .inner_margin(egui::Margin{left:(metrics.padding[3]+metrics.border[3]).clamp(0.,127.) as i8,right:(metrics.padding[1]+metrics.border[1]).clamp(0.,127.) as i8,top:(metrics.padding[0]+metrics.border[0]).clamp(0.,127.) as i8,bottom:(metrics.padding[2]+metrics.border[2]).clamp(0.,127.) as i8})
                                                                     .show(ui,|ui|{
                                                                         ui.allocate_ui_with_layout(egui::vec2(row_width,row_height),egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true).with_main_align(align),|ui|{
@@ -670,33 +727,62 @@ impl View<'_> {
                                                                                 match &f.control {
                                                                                     FieldControl::Select(options)=>{
                                                                                         let label=options.iter().find(|(value,_)|*value==f.value).map(|(_,label)|label.as_str()).unwrap_or("");
-                                                                                        egui::ComboBox::from_id_salt("select").width(if f.style.box_model.width.is_some(){f.width.min(160.)}else{f.width.min(180.)}).selected_text(label).show_ui(ui,|ui|{
+                                                                                        if f.style.appearance_none||f.style.author_background{
+                                                                                            let fill=f.style.bg.unwrap_or(Color32::TRANSPARENT);
+                                                                                            ui.visuals_mut().widgets.inactive.weak_bg_fill=fill;
+                                                                                            ui.visuals_mut().widgets.inactive.bg_fill=fill;
+                                                                                        }
+                                                                                        if f.style.appearance_none||f.style.author_border{
+                                                                                            ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(f.style.border_width[0],f.style.border_color[0].unwrap_or(Color32::TRANSPARENT));
+                                                                                        }
+                                                                                        egui::ComboBox::from_id_salt("select").width(f.width.clamp(55.,row_width.max(55.))).selected_text(egui::RichText::new(label).size(f.style.size.unwrap_or(14.)).color(f.style.fg.unwrap_or(Color32::BLACK))).show_ui(ui,|ui|{
                                                                                             for (value,label) in options {f.edited|=ui.selectable_value(&mut f.value,value.clone(),label).changed();}
                                                                                         });
                                                                                     }
                                                                                     FieldControl::Checkbox=>{f.edited|=ui.checkbox(&mut f.checked,&f.hint).changed();}
                                                                                     FieldControl::Radio=>{if ui.radio(f.checked,&f.hint).clicked(){selected_radio=Some(index);}}
                                                                                     FieldControl::Text|FieldControl::Password=>{
-                                                                                        let input_width=f.style.box_model.width.map(|v|v.resolve(row_width)).unwrap_or(f.width);
-                                                                                        let input_height=f.style.box_model.height.map(|v|v.resolve(row_height)).unwrap_or(20.).min(row_height.max(20.));
+                                                                                        let style=&f.style;
+                                                                                        let custom=author_control(style);
+                                                                                        let room=(row_width-reserve).max(1.);
+                                                                                        let font=style.size.unwrap_or(14.);
+                                                                                        let metrics=crate::css::geometry::box_metrics(style,room);
+                                                                                        let size=control_size(style,room,row_height,f.width,font*1.4);
+                                                                                        let slot=custom.then(||ui.painter().add(egui::Shape::Noop));
                                                                                         let mut editor=egui::TextEdit::singleline(&mut f.value)
                                                                                             .password(matches!(f.control,FieldControl::Password))
-                                                                                            .hint_text(&f.hint).char_limit(4096).align(egui::Align2::LEFT_CENTER).desired_width(input_width);
-                                                                                        if styled_row{editor=editor.frame(egui::Frame::NONE);}
-                                                                                        let response=ui.add_sized([input_width.clamp(40.,(row_width-reserve).max(40.)),input_height],editor);
-                                                                                        let stroke=if response.has_focus(){egui::Stroke::new(1.,Color32::from_rgb(82,154,239))}else{egui::Stroke::new(1.,Color32::from_rgb(180,184,190))};
-                                                                                        if !styled_row{ui.painter().rect_stroke(response.rect,3.,stroke,egui::StrokeKind::Inside);}
+                                                                                            .font(egui::FontId::proportional(font)).text_color_opt(style.fg)
+                                                                                            .hint_text(&f.hint).char_limit(4096).align(egui::Align2::LEFT_CENTER)
+                                                                                            .desired_width(size.x).min_size(size);
+                                                                                        if custom||styled_row{
+                                                                                            editor=editor.frame(egui::Frame::NONE);
+                                                                                            let margin=metrics.padding;
+                                                                                            editor=editor.margin(egui::Margin{
+                                                                                                left:(margin[3]+metrics.border[3]).clamp(0.,127.) as i8,right:(margin[1]+metrics.border[1]).clamp(0.,127.) as i8,
+                                                                                                top:(margin[0]+metrics.border[0]).clamp(0.,127.) as i8,bottom:(margin[2]+metrics.border[2]).clamp(0.,127.) as i8});
+                                                                                        }
+                                                                                        let response=ui.add_sized(size,editor);
+                                                                                        if let Some(slot)=slot{paint_control_background(ui,slot,response.rect,style,self.textures);}
+                                                                                        else if !styled_row{
+                                                                                            let color=if response.has_focus(){Color32::from_rgb(82,154,239)}else{Color32::from_rgb(180,184,190)};
+                                                                                            ui.painter().rect_stroke(response.rect,3.,egui::Stroke::new(1.,color),egui::StrokeKind::Inside);
+                                                                                        }
                                                                                         f.edited|=response.changed();
                                                                                         enter|=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
                                                                                     }
                                                                                 };
                                                                             });
                                                                         }
-                                                                            for (index,button) in buttons.iter().enumerate().filter(|(index,_)|row.buttons.contains(index)){
-                                                                                if ui.add_enabled(valid,egui::Button::new(&button.label).frame(!styled_row)).clicked(){submit=Some(index);}
+                                                                            for (index,button) in buttons.iter().enumerate().filter(|(index,button)|row.buttons.contains(index)&&!matches!(button.style.position,Position::Absolute|Position::Fixed)){
+                                                                                if control_button(ui,button,valid,row_width,row_height,self.textures).clicked(){submit=Some(index);}
                                                                             }
                                                                         });
                                                                     })).inner.response.rect;
+                                                                for (index,button) in buttons.iter().enumerate().filter(|(index,button)|row.buttons.contains(index)&&matches!(button.style.position,Position::Absolute|Position::Fixed)){
+                                                                    let target=positioned_rect(rect,&button.style);
+                                                                    let mut overlay=ui.new_child(egui::UiBuilder::new().id_salt(("button-overlay",index)).max_rect(target).layout(egui::Layout::top_down(egui::Align::Center)));
+                                                                    if control_button(&mut overlay,button,valid,target.width(),target.height(),self.textures).clicked(){submit=Some(index);}
+                                                                }
                                                                 draw_border(ui,rect,&row.style);
                                                                 ui.add_space(metrics.margin[2]);
                                                             }

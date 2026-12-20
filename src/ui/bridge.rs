@@ -100,6 +100,26 @@ pub fn run() -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "CatEngine host thread panicked"))?
 }
 
+#[derive(Default)]
+struct PlayingStream{
+    tab:u64,epoch:u64,source:u32,
+    sent:std::collections::BTreeMap<u32,usize>,
+    ended:bool,
+}
+fn send_stream(playing:&mut PlayingStream,asset:&crate::javascript::media::Asset)->io::Result<()>{
+    for (&track,buffer) in &asset.tracks{
+        let sent=playing.sent.entry(track).or_insert(0);
+        for chunk in buffer.chunks.iter().skip(*sent){
+            emit(json!({"type":"media_stream_chunk","id":playing.tab,"epoch":playing.epoch,"source":playing.source,"track":track,"mime":buffer.mime,"data":chunk.as_ref()}))?;
+            *sent+=1;
+        }
+    }
+    if asset.ended&&!playing.ended{
+        emit(json!({"type":"media_stream_end","id":playing.tab,"epoch":playing.epoch,"source":playing.source}))?;
+        playing.ended=true;
+    }
+    Ok(())
+}
 fn run_loop() -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<Command>(128);
     std::thread::spawn(move || {
@@ -118,6 +138,7 @@ fn run_loop() -> io::Result<()> {
     let mut size=[1024,720];
     let mut color_scheme=crate::css::ColorScheme::Light;
     let mut active: Option<u64>=None;
+    let mut playing:Option<PlayingStream>=None;
     let mut epoch=0;
     let mut dirty=false;
     let mut events=Vec::new();
@@ -131,7 +152,7 @@ fn run_loop() -> io::Result<()> {
             Ok(Command::Quit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(Command::Show{id,url,live,epoch:e,history,color_scheme:scheme})=>{
                 color_scheme=crate::css::ColorScheme::from_name(&scheme);
-                active=None;epoch=e;events.clear();events.push(Event::PointerGone);events.push(Event::ModifiersChanged(Modifiers::default()));modifiers=Modifiers::default();
+                active=None;playing=None;epoch=e;events.clear();events.push(Event::PointerGone);events.push(Event::ModifiersChanged(Modifiers::default()));modifiers=Modifiers::default();
                 app.tabs.retain(|t|live.contains(&t.id));
                 if !url.is_empty() && live.len()<=512 && live.contains(&id) && url_ok(&url) {
                     if let Some(i)=app.tabs.iter().position(|t|t.id==id) {
@@ -171,9 +192,10 @@ fn run_loop() -> io::Result<()> {
                 let next=[width.clamp(1,2560),height.clamp(1,1600)];
                 if next!=size{size=next;dirty=true;follow_up=2;}
             },
-            Ok(Command::Reload)=>{if active.is_some(){let u=app.tabs[app.active].address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}},
+            Ok(Command::Reload)=>{playing=None;if active.is_some(){let u=app.tabs[app.active].address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}},
             Ok(Command::Input{epoch:e,kind,x,y,button,down,key:name,text,ctrl,shift,alt,repeat,delta_x,delta_y})=>{
                 if e!=epoch || active.is_none() {continue}
+                if kind=="media-close"{playing=None;continue}
                 if events.len()>256 {continue}
                 modifiers=Modifiers{ctrl,command:ctrl,shift,alt,..Default::default()};
                 events.push(Event::ModifiersChanged(modifiers));
@@ -297,7 +319,19 @@ fn run_loop() -> io::Result<()> {
             }
         }
         send_frame(&ctx,output,id,epoch,size,tab)?;
-        if let Some((url,video))=media&&crate::javascript::media_allowed(&tab.page.media_csp,&tab.page.url,&url){emit(json!({"type":"media","id":id,"epoch":epoch,"url":url,"video":video}))?;}
+        if let Some((url,video))=media{
+            playing=None;
+            if let Some(source)=url.strip_prefix("meow-media:").and_then(|value|value.parse::<u32>().ok()){
+                if crate::javascript::media_blob_allowed(&tab.page.media_csp)&&let Some(asset)=tab.page.media_assets.assets.get(&source)&&!asset.tracks.is_empty(){
+                    emit(json!({"type":"media_stream_begin","id":id,"epoch":epoch,"source":source,"video":video}))?;
+                    playing=Some(PlayingStream{tab:id,epoch,source,..Default::default()});
+                }
+            }else if crate::javascript::media_allowed(&tab.page.media_csp,&tab.page.url,&url){
+                emit(json!({"type":"media","id":id,"epoch":epoch,"url":url,"video":video}))?;
+            }
+        }
+        if let Some(stream)=&mut playing&&stream.tab==id&&stream.epoch==epoch
+            &&let Some(asset)=tab.page.media_assets.assets.get(&stream.source){send_stream(stream,asset)?;}
         if let Some(url)=link.filter(|u|url_ok(u)){emit(json!({"type":"navigate","id":id,"epoch":epoch,"url":url,"newTab":modifiers.command}))?;}
         if reload {let u=tab.address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}
     }

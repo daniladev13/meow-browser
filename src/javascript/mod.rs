@@ -2,6 +2,8 @@
 //! Scripts have no direct file/socket access; fetch and XHR use a bounded,
 //! same-origin request broker in the trusted host process.
 mod process;
+pub(crate) mod modules;
+pub(crate) mod media;
 pub mod sandbox;
 mod wire;
 use crate::{
@@ -34,6 +36,7 @@ pub struct Source {
     /// First-seen order of stylesheet URLs, including bounded @import resources.
     pub style_order: Vec<String>,
     pub scripts: std::collections::HashMap<String, String>,
+    pub modules: modules::ModuleGraph,
     pub csp: Vec<String>,
 }
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -43,6 +46,8 @@ struct WorkerSource {
     base_url: String,
     #[serde(default)]
     scripts: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    modules: modules::ModuleGraph,
     #[serde(default)]
     styles: Vec<(String, String)>,
     csp: Vec<String>,
@@ -221,15 +226,29 @@ fn csp_allows_external(policy: &str, element: &Element, document: &url::Url, res
     })
 }
 
-/// Whether every enforcing CSP policy permits loading this classic script.
-/// SRI is deliberately not bypassed: scripts with integrity metadata are skipped
-/// until CatEngine has a digest verifier.
+/// Check the effective CSP before fetching a script. Integrity is checked
+/// against the complete response bytes before any code is passed to QuickJS.
 pub fn external_script_allowed(html: &str, headers: &[String], base: &str, target: &str, element: &Element) -> bool {
-    if element.attr("integrity").is_some() { return false; }
     let (Ok(document), Ok(resource)) = (url::Url::parse(base), url::Url::parse(target)) else { return false; };
     if document.scheme() == "https" && resource.scheme() != "https" { return false; }
     let dom = crate::html::parse(html);
     policies_for(&dom, headers).iter().all(|policy| csp_allows_external(policy, element, &document, &resource))
+}
+
+pub(crate) fn integrity_matches(metadata:Option<&str>,bytes:&[u8])->bool{
+    use base64::{Engine as _,engine::general_purpose::{STANDARD,STANDARD_NO_PAD}};
+    use sha2::{Digest,Sha256,Sha384,Sha512};
+    let Some(metadata)=metadata else{return true};
+    if metadata.trim().is_empty(){return true}
+    let values:Vec<_>=metadata.split_ascii_whitespace().take(32).filter_map(|value|{
+        let (algorithm,digest)=value.split_once('-')?;
+        let rank=match algorithm{"sha256"=>1,"sha384"=>2,"sha512"=>3,_=>return None};
+        let digest=digest.split('?').next()?;
+        Some((rank,digest))
+    }).collect();
+    let Some(rank)=values.iter().map(|(rank,_)|*rank).max()else{return false};
+    let expected=match rank{1=>Sha256::digest(bytes).to_vec(),2=>Sha384::digest(bytes).to_vec(),_=>Sha512::digest(bytes).to_vec()};
+    values.into_iter().any(|(candidate,digest)|candidate==rank&&STANDARD.decode(digest).or_else(|_|STANDARD_NO_PAD.decode(digest)).is_ok_and(|value|value==expected))
 }
 
 fn csp_allows_connect(policy:&str,document:&url::Url,resource:&url::Url)->bool{
@@ -239,6 +258,20 @@ pub(crate) fn media_allowed(policies:&[String],document:&str,resource:&str)->boo
     let (Ok(document),Ok(resource))=(url::Url::parse(document),crate::net::allowed(resource))else{return false};
     if document.scheme()=="https"&&resource.scheme()!="https"{return false}
     policies.iter().all(|policy|csp_allows_resource(policy,"media-src",&document,&resource))
+}
+pub(crate) fn media_blob_allowed(policies:&[String])->bool{
+    policies.iter().all(|policy|{
+        let mut media=None;let mut default=None;
+        for directive in policy.split(';'){
+            let mut words=directive.split_whitespace();
+            match words.next().unwrap_or("").to_ascii_lowercase().as_str(){
+                "media-src" if media.is_none()=>media=Some(words.collect::<Vec<_>>()),
+                "default-src" if default.is_none()=>default=Some(words.collect::<Vec<_>>()),
+                _=>{}
+            }
+        }
+        media.or(default).is_none_or(|sources|sources.iter().any(|source|*source=="blob:")&&!sources.contains(&"'none'"))
+    })
 }
 fn csp_allows_resource(policy: &str, directive_name:&str, document: &url::Url, resource: &url::Url) -> bool {
     let mut connect = None;
@@ -284,93 +317,69 @@ fn csp_allows_resource(policy: &str, directive_name:&str, document: &url::Url, r
     })
 }
 
-/// Resolve a bounded batch of same-origin GET requests on the trusted host side.
-/// The QuickJS child never receives sockets, credentials, or filesystem access.
+/// Resolve a bounded batch of requests on the trusted host. The worker
+/// receives filtered response headers and bytes, never sockets or cookies.
 fn fetch_requests(
-    requests: &[NetworkRequest],
-    document_url: &str,
-    policies: &[String],
-    total_requests: &mut usize,
-    total_bytes: &mut usize,
-) -> Result<Vec<NetworkReply>, String> {
-    if requests.len() > 4 { return Err("Слишком много сетевых запросов за кадр".into()); }
-    let document = url::Url::parse(document_url).map_err(|_| "Некорректный URL документа")?;
-    let mut replies = Vec::with_capacity(requests.len());
-    for request in requests {
-        let mut reply = NetworkReply {
-            id: request.id, ok: false, status: 0, url: String::new(),
-            content_type: String::new(), body: String::new(), error: String::new(),
-        };
-        if request.id == 0 || request.url.len() > 8192 || !request.method.eq_ignore_ascii_case("GET")
-            || !matches!(request.purpose.as_str(), "" | "fetch" | "script") {
-            reply.error = "CatEngine supports bounded same-origin GET requests".into();
-            replies.push(reply);
-            continue;
-        }
-        if *total_requests >= 16 {
-            reply.error = "Лимит сетевых запросов страницы".into();
-            replies.push(reply);
-            continue;
-        }
-        let Some(target) = crate::net::resolve_resource(document_url, &request.url) else {
-            reply.error = "Недопустимый URL сетевого запроса".into();
-            replies.push(reply);
-            continue;
-        };
-        let Ok(resource) = url::Url::parse(&target) else {
-            reply.error = "Недопустимый URL сетевого запроса".into();
-            replies.push(reply);
-            continue;
-        };
-        if !same_origin(&document, &resource) {
-            reply.error = "Cross-origin fetch is not supported by CatEngine".into();
-            replies.push(reply);
-            continue;
-        }
-        let script = request.purpose == "script";
-        let element = Element { tag: "script".into(), attrs: Default::default(), children: Vec::new() };
-        let allowed = |resource: &url::Url| policies.iter().all(|policy| {
-            if script { csp_allows_external(policy, &element, &document, resource) }
-            else { csp_allows_connect(policy, &document, resource) }
-        });
-        if !allowed(&resource) {
-            reply.error = "Blocked by Content Security Policy".into();
-            replies.push(reply);
-            continue;
-        }
-        let remaining = 4 * 1024 * 1024usize - (*total_bytes).min(4 * 1024 * 1024);
-        let limit = remaining.min(512 * 1024);
-        if limit == 0 {
-            reply.error = "Лимит сетевого трафика страницы".into();
-            replies.push(reply);
-            continue;
-        }
-        match crate::net::fetch(&target, Some(document_url), limit as u64, false) {
-            Ok(response) => {
-                let size = response.bytes.len();
-                let final_allowed = url::Url::parse(&response.url).is_ok_and(|final_url| allowed(&final_url));
-                let mime = response.mime.split(';').next().unwrap_or("").trim();
-                let executable = matches!(mime, "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript" | "text/x-javascript");
-                let body = response.text();
-                *total_bytes = (*total_bytes).saturating_add(size);
-                *total_requests += 1;
-                if !final_allowed || script && !executable {
-                    reply.error = if !final_allowed { "Blocked by Content Security Policy" } else { "Invalid script MIME type" }.into();
-                    replies.push(reply);
-                    continue;
-                }
-                reply.ok = (200..300).contains(&response.status);
-                reply.status = response.status;
-                reply.url = response.url;
-                reply.body = body;
-                reply.content_type = response.mime;
-                if !reply.ok { reply.error = format!("HTTP {}", reply.status); }
+    requests:&[NetworkRequest],document_url:&str,policies:&[String],
+    total_requests:&mut usize,total_bytes:&mut usize,
+)->Result<Vec<NetworkReply>,String>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    if requests.len()>4{return Err("Too many network requests per frame".into())}
+    let document=url::Url::parse(document_url).map_err(|_|"Invalid document URL")?;
+    let mut replies=Vec::with_capacity(requests.len());
+    let mut batch_bytes=0usize;
+    for request in requests{
+        let mut reply=NetworkReply{id:request.id,..Default::default()};
+        let result=(||->Result<(),String>{
+            if request.id==0||request.url.len()>8192||!matches!(request.purpose.as_str(),""|"fetch"|"script"){return Err("Invalid network request".into())}
+            if *total_requests>=64{return Err("Document request limit exceeded".into())}
+            let target=crate::net::resolve_resource(document_url,&request.url).ok_or("Invalid request URL")?;
+            let resource=url::Url::parse(&target).map_err(|_|"Invalid request URL")?;
+            let script=request.purpose=="script";
+            let element=Element{tag:"script".into(),attrs:Default::default(),children:Vec::new()};
+            let allowed=|resource:&url::Url|policies.iter().all(|policy|{
+                if script{csp_allows_external(policy,&element,&document,resource)}else{csp_allows_connect(policy,&document,resource)}
+            });
+            if !allowed(&resource){return Err("Blocked by Content Security Policy".into())}
+            let limit=(16*1024*1024usize).saturating_sub(*total_bytes)
+                .min((1024*1024usize).saturating_sub(batch_bytes))
+                .min(if script{512*1024}else{256*1024});
+            if limit==0{return Err("Document network byte limit exceeded".into())}
+            *total_requests+=1;
+            if script{
+                if !request.method.eq_ignore_ascii_case("GET")||!same_origin(&document,&resource){return Err("Dynamic classic script must be same-origin GET".into())}
+                let response=crate::net::fetch(&target,Some(document_url),limit as u64,false)?;
+                let final_allowed=url::Url::parse(&response.url).is_ok_and(|url|allowed(&url));
+                let mime=response.mime.split(';').next().unwrap_or("").trim();
+                if !final_allowed||!matches!(mime,""|"text/javascript"|"application/javascript"|"text/ecmascript"|"application/ecmascript"|"application/x-javascript"|"text/x-javascript"){return Err("Blocked script response".into())}
+                *total_bytes+=response.bytes.len();
+                batch_bytes+=response.bytes.len();
+                reply.status=response.status;
+                reply.url=response.url.clone();
+                reply.body=response.text();
+                reply.content_type=response.mime;
+            }else{
+                if request.body_base64.len()>350_000{return Err("Request body limit exceeded".into())}
+                let body=STANDARD.decode(&request.body_base64).map_err(|_|"Invalid request body")?;
+                let options=crate::net::fetch_api::Options{
+                    method:request.method.to_ascii_uppercase(),mode:request.mode.clone(),credentials:request.credentials.clone(),
+                    headers:request.headers.clone(),body,
+                };
+                let response=crate::net::fetch_api::fetch(&document,&target,options,limit as u64,allowed)?;
+                *total_bytes+=response.bytes.len();
+                batch_bytes+=response.bytes.len();
+                reply.status=response.status;
+                reply.url=response.url;
+                reply.content_type=response.mime;
+                reply.headers=response.headers;
+                reply.body_base64=STANDARD.encode(response.bytes);
+                reply.response_type=response.response_type.into();
+                reply.redirected=response.redirected;
             }
-            Err(error) => {
-                *total_requests += 1;
-                reply.error = error.chars().take(256).collect();
-            }
-        }
+            reply.ok=(200..300).contains(&reply.status);
+            Ok(())
+        })();
+        if let Err(error)=result{reply.error=error.chars().take(256).collect();}
         replies.push(reply);
     }
     Ok(replies)
@@ -382,7 +391,7 @@ pub fn inline_script_policy(html: &str, headers: &[String]) -> (bool, bool) {
     let mut has_inline = false;
     let mut allowed = false;
     dom.visit_active(&mut |element| {
-        if classic_inline_script(element) {
+        if classic_inline_script(element)||modules::is_module(element)&&element.attr("src").is_none() {
             has_inline = true;
             if policies
                 .iter()
@@ -406,6 +415,8 @@ struct Snapshot {
     cookie_writes: Vec<String>,
     #[serde(default)]
     navigation: Option<RawNavigation>,
+    #[serde(default)]
+    media_ops:Vec<media::MediaOp>,
 }
 #[derive(Debug, serde::Deserialize)]
 struct RawNavigation {
@@ -458,8 +469,16 @@ struct NetworkRequest {
     method: String,
     #[serde(default)]
     purpose: String,
+    #[serde(default)]
+    mode:String,
+    #[serde(default)]
+    credentials:String,
+    #[serde(default)]
+    headers:Vec<(String,String)>,
+    #[serde(default)]
+    body_base64:String,
 }
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize,Default)]
 struct NetworkReply {
     id: u32,
     ok: bool,
@@ -468,6 +487,13 @@ struct NetworkReply {
     content_type: String,
     body: String,
     error: String,
+    #[serde(skip_serializing_if="String::is_empty")]
+    body_base64:String,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    headers:Vec<(String,String)>,
+    #[serde(skip_serializing_if="String::is_empty")]
+    response_type:String,
+    redirected:bool,
 }
 #[derive(Debug)]
 enum WorkerAction {
@@ -638,7 +664,7 @@ pub fn worker() -> Result<(), String> {
     })?;
     let mut previous = String::new();
     let mut tick = false;
-    let result = run_with_color_scheme(
+    let result = run_with_modules(
         &source.html,
         &source.base_url,
         &source.csp,
@@ -647,6 +673,7 @@ pub fn worker() -> Result<(), String> {
         &source.cookies,
         &source.http_only_cookies,
         source.color_scheme,
+        &source.modules,
         |json, delay| {
         if tick && previous == json {
             send(&mut output, route, UNCHANGED, &delay.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -739,6 +766,20 @@ fn run_with_color_scheme(
     initial_cookies: &str,
     http_only_cookies: &[String],
     color_scheme: crate::css::ColorScheme,
+    exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
+) -> Result<(), String> {
+    run_with_modules(src,base_url,headers,external_scripts,external_styles,initial_cookies,http_only_cookies,color_scheme,&modules::ModuleGraph::default(),exchange)
+}
+fn run_with_modules(
+    src: &str,
+    base_url: &str,
+    headers: &[String],
+    external_scripts: &std::collections::HashMap<String, String>,
+    external_styles: &[(String, String)],
+    initial_cookies: &str,
+    http_only_cookies: &[String],
+    color_scheme: crate::css::ColorScheme,
+    module_graph:&modules::ModuleGraph,
     mut exchange: impl FnMut(&str, u32) -> Result<Option<WorkerAction>, String>,
 ) -> Result<(), String> {
     let dom = crate::html::parse(src);
@@ -753,10 +794,16 @@ fn run_with_color_scheme(
         let index = script_index;
         script_index += 1;
         if scripts.len() >= 32 { return; }
-        if classic_inline_script(e)
+        if modules::is_module(e){
+            if e.attr("src").is_some(){
+                if let Some(url)=module_graph.roots.get(&index){scripts.push((index,true,String::new(),Some(url.clone())));}
+            }else if policies.iter().all(|policy|csp_allows_inline(policy,e)){
+                scripts.push((index,true,e.text(),Some(modules::inline_name(&resource_base,index))));
+            }
+        }else if classic_inline_script(e)
             && policies.iter().all(|policy| csp_allows_inline(policy, e))
         {
-            scripts.push((index, false, e.text()));
+            scripts.push((index, false, e.text(),None));
         } else if e.tag == "script" {
             let kind = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
             if matches!(kind.as_str(), "" | "text/javascript" | "application/javascript")
@@ -766,15 +813,16 @@ fn run_with_color_scheme(
                 && let (Ok(document), Ok(resource)) = (url::Url::parse(base_url), url::Url::parse(&target))
                 && policies.iter().all(|policy| csp_allows_external(policy, e, &document, &resource))
             {
-                scripts.push((index, e.attr("defer").is_some() && e.attr("async").is_none(), code.clone()));
+                scripts.push((index, e.attr("defer").is_some() && e.attr("async").is_none(), code.clone(),None));
             }
         }
     });
     if count > MAX_DOM_ELEMENTS { return Err(format!("Лимит {MAX_DOM_ELEMENTS} элементов")); }
-    scripts.sort_by_key(|(_, deferred, _)| *deferred);
+    scripts.sort_by_key(|(_, deferred, _,_)| *deferred);
     let json = serde_json::to_string(&dom).map_err(|e| e.to_string())?;
     let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(80 * 1024 * 1024);
+    module_graph.install(&rt);
     rt.set_max_stack_size(512 * 1024);
     let clock = Instant::now();
     let deadline = Arc::new(AtomicUsize::new(0));
@@ -838,7 +886,14 @@ fn run_with_color_scheme(
             if html.len()>512*1024{return "{}".into()}
             serde_json::to_string(&crate::html::parse(&html)).unwrap_or_else(|_|"{}".into())
         }).map_err(&error)?;
-        let mut args = rquickjs::function::Args::new(ctx.clone(),11);
+        let css_declarations=Function::new(ctx.clone(),|source:String|crate::css::web_declarations(&source)).map_err(&error)?;
+        let css_rules=Function::new(ctx.clone(),move |source:String,base:String,width:f32,height:f32|{
+            crate::css::web_rules(&source,&base,crate::css::Viewport::new(width,height).with_color_scheme(color_scheme))
+        }).map_err(&error)?;
+        let css_query=Function::new(ctx.clone(),|tree:String,selector:String|{
+            crate::css::web_query(&tree,&selector).and_then(|values|serde_json::to_string(&values).ok())
+        }).map_err(&error)?;
+        let mut args = rquickjs::function::Args::new(ctx.clone(),14);
         args.push_arg(json).map_err(&error)?;
         args.push_arg(base_url).map_err(&error)?;
         args.push_arg(style_json).map_err(&error)?;
@@ -850,6 +905,9 @@ fn run_with_color_scheme(
         args.push_arg(random_bytes).map_err(&error)?;
         args.push_arg(resolve_url).map_err(&error)?;
         args.push_arg(parse_document).map_err(&error)?;
+        args.push_arg(css_declarations).map_err(&error)?;
+        args.push_arg(css_rules).map_err(&error)?;
+        args.push_arg(css_query).map_err(&error)?;
         let dispatch: Function = init
             .call_arg(args)
             .map_err(|e| {
@@ -859,13 +917,29 @@ fn run_with_color_scheme(
         let mut interactive = false;
         let mut initial_script_timed_out = false;
         let mut navigation_started=false;
-        for (index, deferred, script) in scripts {
+        let mut module_promises=Vec::new();
+        for (index, deferred, script,module_name) in scripts {
             if deferred && !interactive {
                 dispatch.call::<_, ()>((-7, clock.elapsed().as_secs_f64() * 1000., "")).map_err(&error)?;
                 interactive = true;
             }
             dispatch.call::<_, ()>((-6, clock.elapsed().as_secs_f64() * 1000., index.to_string())).map_err(&error)?;
-            if let Err(failure) = ctx.eval::<(), _>(script) {
+            let result=if let Some(name)=module_name{
+                let promise=if module_graph.roots.contains_key(&index){
+                    let wrapper=modules::inline_name(&resource_base,index);
+                    rquickjs::Module::evaluate(ctx.clone(),wrapper,format!("import {};",serde_json::to_string(&name).unwrap_or_default()))
+                }else{
+                    rquickjs::Module::declare(ctx.clone(),name,script).and_then(|module|{
+                        module.meta()?.set("url",base_url)?;
+                        module.eval().map(|(_,promise)|promise)
+                    })
+                };
+                promise.and_then(|promise|{
+                    for _ in 0..64{if promise.state()!=rquickjs::promise::PromiseState::Pending||!ctx.execute_pending_job(){break}}
+                    match promise.result::<()>(){Some(result)=>result,None=>{module_promises.push(promise);Ok(())}}
+                })
+            }else{ctx.eval::<(),_>(script)};
+            if let Err(failure)=result {
                 let message = error(failure);
                 let timed_out = clock.elapsed().as_millis() as usize >= deadline.load(Ordering::Relaxed);
                 if recover && timed_out && !message.to_ascii_lowercase().contains("out of memory") {
@@ -918,6 +992,14 @@ fn run_with_color_scheme(
                 }
             }
             skip_pending_jobs = false;
+            let mut pending=Vec::new();
+            for promise in module_promises.drain(..){
+                match promise.result::<()>(){Some(Ok(()))=>{},Some(Err(failure))=>{
+                    let message=error(failure);
+                    dispatch.call::<_,()>((-5,clock.elapsed().as_secs_f64()*1000.,message)).map_err(&error)?;
+                },None=>pending.push(promise)}
+            }
+            module_promises=pending;
             let now = clock.elapsed().as_secs_f64() * 1000.;
             if recover && (initial_script_timed_out || navigation_started || action == 0) {
                 deadline.store(
@@ -1024,8 +1106,8 @@ mod tests {
         let mut cycles = 0;
         let mut final_snapshot = None;
         let replies = serde_json::to_string(&[
-            NetworkReply { id: 1, ok: true, status: 200, url: "https://example.org/api/data".into(), content_type: "application/json".into(), body: r#"{"message":"json-ok"}"#.into(), error: String::new() },
-            NetworkReply { id: 2, ok: true, status: 200, url: "https://example.org/api/xhr".into(), content_type: "text/plain".into(), body: "xhr-ok".into(), error: String::new() },
+            NetworkReply { id: 1, ok: true, status: 200, url: "https://example.org/api/data".into(), content_type: "application/json".into(), body: r#"{"message":"json-ok"}"#.into(), error: String::new(),..Default::default() },
+            NetworkReply { id: 2, ok: true, status: 200, url: "https://example.org/api/xhr".into(), content_type: "text/plain".into(), body: "xhr-ok".into(), error: String::new(),..Default::default() },
         ]).unwrap();
         run(html, "https://example.org/", &[], &std::collections::HashMap::new(), &[], |json, _| {
             cycles += 1;
@@ -1117,6 +1199,51 @@ mod tests {
         let snapshot:Snapshot=serde_json::from_str(&serialized.expect("DOM snapshot")).unwrap();
         let page=layout::from_dom("https://theme-test.example/",&snapshot.root, |_|None);
         assert_eq!(page.title,"true|false");
+    }
+
+    #[test]
+    fn modules_custom_elements_and_servo_queries(){
+        let html=r#"<title>before</title><x-card></x-card><section><p class="active">one</p><span></span><p class="active">two</p></section>
+        <script type="module">
+            import {value} from "./dep.js";
+            class Card extends HTMLElement {
+                connectedCallback(){
+                    const shadow=this.attachShadow({mode:"open"});
+                    shadow.innerHTML="<style>p {color:red}</style><p>shadow works</p>";
+                }
+            }
+            customElements.define("x-card",Card);
+            document.title=value+"|"+document.querySelector("section:has(>span) > p:nth-child(2 of .active)").textContent;
+        </script>"#;
+        let mut graph=modules::ModuleGraph::default();
+        graph.sources.insert("https://example.org/dep.js".into(),"export const value='module works';".into());
+        let mut serialized=None;
+        run_with_modules(html,"https://example.org/",&[],&Default::default(),&[],"",&[],crate::css::ColorScheme::Light,&graph,|json,_|{serialized=Some(json.to_owned());Ok(None)}).unwrap();
+        let snapshot:Snapshot=serde_json::from_str(&serialized.unwrap()).unwrap();
+        let page=layout::from_dom("https://example.org/",&snapshot.root,|_|None);
+        assert_eq!(page.title,"module works|two");
+        assert!(page.text.contains("shadow works"));
+    }
+
+    #[test]
+    fn fetch_and_media_source_have_bounded_binary_operations(){
+        let html=r#"<video id="v"></video><script>
+            fetch("/api",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cat:true})});
+            const source=new MediaSource();
+            source.addEventListener("sourceopen",()=>{
+                const buffer=source.addSourceBuffer("video/mp4");
+                buffer.appendBuffer(new Uint8Array([1,2,3]).buffer);
+            });
+            document.getElementById("v").src=URL.createObjectURL(source);
+        </script>"#;
+        let mut serialized=None;
+        run(html,"https://example.org/",&[],&Default::default(),&[],|json,_|{serialized=Some(json.to_owned());Ok(None)}).unwrap();
+        let snapshot:Snapshot=serde_json::from_str(&serialized.unwrap()).unwrap();
+        assert_eq!(snapshot.requests[0].method,"POST");
+        assert!(!snapshot.requests[0].body_base64.is_empty());
+        let mut store=media::MediaStore::default();
+        store.apply(snapshot.media_ops).unwrap();
+        assert_eq!(store.assets[&1].tracks[&1].chunks[0].as_ref(),"AQID");
     }
 
     #[test]
