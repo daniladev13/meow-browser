@@ -58,6 +58,10 @@ fn cookie_file() -> std::path::PathBuf {
 
 fn restore_once() {
     RESTORED.get_or_init(|| {
+        // Тесты не должны читать и портить настоящий профиль.
+        if cfg!(test) {
+            return;
+        }
         let Ok(text) = std::fs::read_to_string(cookie_file()) else { return };
         let Ok(stored) = serde_json::from_str::<Vec<StoredCookie>>(&text) else { return };
         let now = SystemTime::now();
@@ -84,7 +88,13 @@ fn restore_once() {
     });
 }
 
+/// Записывает куки на диск. Запись сериализована: страницы загружают ресурсы параллельно.
 fn persist() {
+    if cfg!(test) {
+        return;
+    }
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let jar = JAR.lock().unwrap();
     let stored: Vec<_> = jar.iter().filter(|entry| !entry.expired(SystemTime::now())).map(|entry| StoredCookie {
         origin: entry.origin.clone(),
@@ -259,7 +269,9 @@ pub fn store_from_headers(url: &Url, headers: &ureq::http::HeaderMap) -> usize {
         accepted += 1;
     }
     drop(jar);
-    persist();
+    if accepted > 0 {
+        persist();
+    }
     accepted
 }
 

@@ -867,6 +867,23 @@ pub fn build_page(url:&str,source:&str)->Page{with_resources(url,source,|_|None)
 pub fn with_resources(url:&str,source:&str,fetch:impl FnMut(&str)->Option<String>)->Page{
     collect(url,html::parse(source),fetch)
 }
+/// Адреса таблиц стилей из `<link rel=stylesheet>` в том порядке и с теми же лимитами, что и в `collect`.
+/// Загрузчик скачивает их заранее параллельно, чтобы раскладка не ждала сеть по одному файлу.
+pub fn stylesheet_urls(url:&str,doc:&Element)->Vec<String>{
+    let mut base=None;
+    doc.visit_active(&mut |e|{if e.tag=="base"&&base.is_none(){base=e.attr("href").and_then(|v|net::resolve(url,v))}});
+    let base=base.unwrap_or_else(||url.into());
+    let mut urls:Vec<String>=Vec::new();
+    doc.visit_active(&mut |element|{
+        if urls.len()>=24{return}
+        if element.tag=="link"&&element.attr("rel").is_some_and(|v|v.split_ascii_whitespace().any(|r|r.eq_ignore_ascii_case("stylesheet"))){
+            if let Some(found)=element.attr("href").and_then(|value|net::resolve_resource(&base,value)){
+                if !urls.contains(&found){urls.push(found)}
+            }
+        }
+    });
+    urls
+}
 pub fn from_dom(url:&str,doc:&Element,fetch:impl FnMut(&str)->Option<String>)->Page{
     collect(url,doc.clone(),fetch)
 }
@@ -1172,6 +1189,11 @@ mod tests {
         assert_eq!(page.canvas_bg,crate::css::color("#111"));
     }
 
+    #[test]
+    fn stylesheet_urls_use_base_keep_order_and_skip_duplicates(){
+        let doc=html::parse(r#"<head><base href="https://cdn.example.org/a/"><link rel="stylesheet" href="x.css"><link rel="preload" href="no.css"><link rel="STYLESHEET" href="/y.css"><link rel="stylesheet" href="x.css"></head><p>t</p>"#);
+        assert_eq!(stylesheet_urls("https://example.org/",&doc),vec!["https://cdn.example.org/a/x.css".to_string(),"https://cdn.example.org/y.css".to_string()]);
+    }
     #[test]
     fn imported_stylesheets_are_loaded_before_the_parent_sheet(){
         let page=with_resources("https://example.org/css/page.html",r#"<link rel="stylesheet" href="main.css"><p class="target">CSS import</p>"#,|url|{

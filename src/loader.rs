@@ -5,13 +5,50 @@ use crate::{
 };
 use egui::{ColorImage, Context};
 use std::{
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     time::Instant,
 };
+const FETCH_WORKERS: usize = 6;
+fn parallel<T: Send, R: Send>(items: Vec<T>, workers: usize, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let total = items.len();
+    if total <= 1 || workers <= 1 {
+        return items.into_iter().map(work).collect();
+    }
+    let queue = Mutex::new(items.into_iter().enumerate().collect::<VecDeque<_>>());
+    let done = Mutex::new(Vec::with_capacity(total));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(total) {
+            let spawned = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some((index, item)) = next else { break };
+                        let value = work(item);
+                        done.lock().unwrap().push((index, value));
+                    }
+                });
+            if spawned.is_err() {
+                break;
+            }
+        }
+    });
+    // Если поток не удалось создать, остаток очереди добирается здесь.
+    loop {
+        let next = queue.lock().unwrap().pop_front();
+        let Some((index, item)) = next else { break };
+        let value = work(item);
+        done.lock().unwrap().push((index, value));
+    }
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, value)| value).collect()
+}
 pub enum Output {
     Ready(Page, u128),
     Preview(Page, u128),
@@ -167,11 +204,25 @@ impl Job {
             base_url: res.url.clone(),
             ..Default::default()
         });
-        let mut page = layout::with_resources(&res.url, &html, |url| {
+        let document = crate::html::parse(&html);
+        let mut prefetched: HashMap<String, Result<net::Response, String>> = {
+            let urls = layout::stylesheet_urls(&res.url, &document);
+            let fetched = parallel(urls.clone(), FETCH_WORKERS, |url| {
+                if self.stopped() || start.elapsed().as_secs() > 10 {
+                    return Err(String::new());
+                }
+                net::fetch_resource(&url, &res.url, 384 * 1024, self.refresh)
+            });
+            urls.into_iter().zip(fetched).collect()
+        };
+        let mut page = layout::from_dom(&res.url, &document, |url| {
             if self.stopped() || start.elapsed().as_secs() > 10 {
                 return None;
             }
-            match net::fetch_resource(url, &res.url, 384 * 1024, self.refresh) {
+            let fetched = prefetched
+                .remove(url)
+                .unwrap_or_else(|| net::fetch_resource(url, &res.url, 384 * 1024, self.refresh));
+            match fetched {
                 Ok(r) if r.mime.is_empty() || r.mime.starts_with("text/css") => {
                     hits += usize::from(r.cached);
                     let css = r.text();
@@ -190,13 +241,12 @@ impl Job {
             }
         });
         if html.to_ascii_lowercase().contains("<video")||html.to_ascii_lowercase().contains("<audio")||source.is_some(){
-            page.media_csp=crate::javascript::policies_for(&crate::html::parse(&html),&res.csp);
+            page.media_csp=crate::javascript::policies_for(&document,&res.csp);
         }
         if let Some(mut js) = source {
             if crate::javascript::remote(&res.url)&&!page.blocks.is_empty(){send(Output::Preview(page.clone(),start.elapsed().as_millis()));}
             let (has_inline, inline_allowed) =
                 crate::javascript::inline_script_policy(&html, &res.csp);
-            let document = crate::html::parse(&html);
             let resource_base=crate::html::document_base(&document,&res.url);
             let mut script_urls: Vec<(String, crate::html::Element)> = Vec::new();
             let mut has_external_script = false;
@@ -214,11 +264,18 @@ impl Job {
                 }
             });
             let mut script_bytes = 0usize;
-            for (url, element) in script_urls {
+            // Скрипты скачиваются пачками параллельно; лимиты байт и времени проверяются между пачками.
+            'scripts: for batch in script_urls.chunks(FETCH_WORKERS) {
                 if self.stopped() || start.elapsed().as_secs() > 20 || script_bytes >= 6 * 1024 * 1024 { break; }
-                if let Ok(resource) = net::fetch_resource(&url, &res.url, 3 * 1024 * 1024, self.refresh) {
+                let urls: Vec<String> = batch.iter().map(|(url, _)| url.clone()).collect();
+                let fetched = parallel(urls, FETCH_WORKERS, |url| {
+                    net::fetch_resource(&url, &res.url, 3 * 1024 * 1024, self.refresh)
+                });
+                for ((url, element), result) in batch.iter().zip(fetched) {
+                    if script_bytes >= 6 * 1024 * 1024 { break 'scripts; }
+                    let Ok(resource) = result else { continue };
                     // Re-check CSP against the final redirect target before any code can run.
-                    if !crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &resource.url, &element) {
+                    if !crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &resource.url, element) {
                         skipped += 1;
                         continue;
                     }
@@ -236,7 +293,7 @@ impl Job {
                         let code = resource.text();
                         if script_bytes + code.len() <= 6 * 1024 * 1024 {
                             script_bytes += code.len();
-                            js.scripts.insert(url, code);
+                            js.scripts.insert(url.clone(), code);
                             hits += usize::from(resource.cached);
                         }
                     } else {
@@ -258,48 +315,86 @@ impl Job {
         }
         let sources = page.images.clone();
         send(Output::Ready(page, start.elapsed().as_millis()));
-        let mut pixels = 0;
-        for url in sources {
-            if self.stopped() {
-                return;
-            }
-            if pixels >= 12_000_000 || start.elapsed().as_secs() > 30 {
-                skipped += 1;
-                continue;
-            }
-            if let Some(bytes)=net::inline_image(&url) {
-                match net::picture_resource(&bytes,"") {
-                    Ok(img) if img.pixels().len()<=12_000_000-pixels=>{
-                        pixels+=img.pixels().len();send(Output::Image(url,img));
-                    }
-                    _=>skipped+=1,
+        // Картинки (миниатюры, иконки) скачиваются и декодируются параллельно и показываются по мере готовности.
+        let pixels = AtomicUsize::new(0);
+        let image_skipped = AtomicUsize::new(0);
+        let image_hits = AtomicUsize::new(0);
+        let queue = Mutex::new(sources.into_iter().collect::<VecDeque<_>>());
+        let load_images = || {
+            loop {
+                if self.stopped() {
+                    return;
                 }
-                continue;
-            }
-            match net::fetch_resource(&url, &res.url, 6 * 1024 * 1024, self.refresh) {
-                Ok(resource) => {
-                    hits += usize::from(resource.cached);
-                    if !["png", "jpeg", "jpg", "webp", "gif", "svg", "icon", "ico"].iter().any(|format| resource.mime.contains(format)) {
-                        skipped += 1;
-                        continue;
-                    }
-                    match net::picture_resource(&resource.bytes,&resource.mime) {
-                        Ok(img) if img.pixels().len() <= 12_000_000 - pixels => {
-                            pixels += img.pixels().len();
-                            send(Output::Image(url, img));
+                let next = queue.lock().unwrap().pop_front();
+                let Some(url) = next else { return };
+                if pixels.load(Ordering::Relaxed) >= 12_000_000 || start.elapsed().as_secs() > 30 {
+                    image_skipped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let (bytes, mime, cached) = if let Some(bytes) = net::inline_image(&url) {
+                    (Arc::<[u8]>::from(bytes), String::new(), false)
+                } else {
+                    match net::fetch_resource(&url, &res.url, 6 * 1024 * 1024, self.refresh) {
+                        Ok(resource) => {
+                            if !["png", "jpeg", "jpg", "webp", "gif", "svg", "icon", "ico"].iter().any(|format| resource.mime.contains(format)) {
+                                image_skipped.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            (resource.bytes, resource.mime, resource.cached)
                         }
-                        _ => skipped += 1,
+                        Err(_) => {
+                            image_skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                };
+                image_hits.fetch_add(usize::from(cached), Ordering::Relaxed);
+                match net::picture_resource(&bytes, &mime) {
+                    Ok(img) if img.pixels().len() <= 12_000_000usize.saturating_sub(pixels.load(Ordering::Relaxed)) => {
+                        pixels.fetch_add(img.pixels().len(), Ordering::Relaxed);
+                        send(Output::Image(url, img));
+                    }
+                    _ => {
+                        image_skipped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                Err(_) => skipped += 1,
             }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..FETCH_WORKERS {
+                let spawned = std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, &load_images);
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            // Текущий поток тоже работает: страница догружается, даже если новые потоки не создались.
+            load_images();
+        });
+        if self.stopped() {
+            return;
         }
+        skipped += image_skipped.load(Ordering::Relaxed);
+        hits += image_hits.load(Ordering::Relaxed);
         send(Output::Done(skipped, hits))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parallel_keeps_input_order_and_runs_every_item() {
+        let values: Vec<u32> = (0..40).collect();
+        let doubled = super::parallel(values.clone(), super::FETCH_WORKERS, |v| {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from((40 - v) % 5)));
+            v * 2
+        });
+        assert_eq!(doubled, values.iter().map(|v| v * 2).collect::<Vec<_>>());
+        assert!(super::parallel(Vec::<u32>::new(), 4, |v| v).is_empty());
+        assert_eq!(super::parallel(vec![7], 4, |v| v + 1), vec![8]);
+    }
+
     use super::*;
     use std::{
         io::{BufRead, BufReader, Cursor, Write},

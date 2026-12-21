@@ -67,7 +67,7 @@ pub fn resolve(input: &str, engine: Engine) -> String {
     if let Some(rest) = lower.strip_prefix("meow://") {
         let page = rest.split(['?', '#']).next().unwrap_or("").trim_matches('/');
         return internal(match page {
-            "history" | "bookmarks" | "settings" | "engine" | "update" => page,
+            "downloads" | "history" | "bookmarks" | "settings" | "engine" | "update" => page,
             _ => "newtab",
         });
     }
@@ -231,10 +231,14 @@ mod tests {
             resolve("file.txt", Engine::Google).starts_with("https://www.google.com/search?q=")
                 || resolve("file.txt", Engine::Google).starts_with("https://file.txt")
         );
-        assert_eq!(resolve("meow://downloads", Engine::Google), internal("newtab"));
+        assert_eq!(
+            resolve("meow://downloads", Engine::Google),
+            internal("downloads")
+        );
         assert_eq!(resolve("meow://bookmarks", Engine::Google), internal("bookmarks"));
         assert_eq!(resolve("meow://engine", Engine::Google), internal("engine"));
         assert_eq!(resolve("meow://unknown", Engine::Google), internal("newtab"));
+        assert_eq!(display(&internal("downloads")), "meow://downloads");
         assert_eq!(display(&internal("newtab")), "");
     }
     #[test]

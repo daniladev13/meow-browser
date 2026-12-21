@@ -1,6 +1,12 @@
 // Встраивает иконку Windows и пользовательскую иллюстрацию питомца.
 // Для питомца поддерживаются assets/furry-transparent.png и frontend/furry.png.
+// Цветные варианты берутся из frontend/furry-<цвет>.png (blue, green, red, yellow).
+const FURRY_COLORS: [&str; 4] = ["blue", "green", "red", "yellow"];
+
 fn main() {
+    for color in FURRY_COLORS {
+        println!("cargo:rerun-if-changed=frontend/furry-{color}.png");
+    }
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/furry-transparent.png");
     println!("cargo:rerun-if-changed=frontend/furry.png");
@@ -30,6 +36,16 @@ fn main() {
         })
         .unwrap_or_else(|| TRANSPARENT_PNG.to_vec());
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Цветной вариант без файла откатывается на белого фурри — сборка не ломается.
+    for color in FURRY_COLORS {
+        let path = format!("frontend/furry-{color}.png");
+        let bytes = std::fs::read(&path)
+            .ok()
+            .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+            .unwrap_or_else(|| artwork.clone());
+        std::fs::write(out.join(format!("furry-{color}.png")), bytes)
+            .expect("write embedded furry color artwork");
+    }
     std::fs::write(out.join("furry.png"), artwork).expect("write embedded furry artwork");
 
     #[cfg(windows)]

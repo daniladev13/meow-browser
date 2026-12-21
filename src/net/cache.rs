@@ -5,8 +5,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use ureq::http::HeaderMap;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ITEMS: usize = 96;
+// Скрипты и стили крупных сайтов (например, YouTube) занимают десятки мегабайт, а живут неделями:
+// большой кэш и час жизни ускоряют повторные открытия и переходы внутри сайта.
+const MAX_BYTES: usize = 40 * 1024 * 1024;
+const MAX_ITEMS: usize = 256;
 struct Entry {
     key: String,
     bytes: Arc<[u8]>,
@@ -109,7 +111,7 @@ fn lifetime(h: &HeaderMap) -> Option<Duration> {
     } else {
         0
     };
-    let secs = ttl?.saturating_sub(age.max(elapsed)).min(300);
+    let secs = ttl?.saturating_sub(age.max(elapsed)).min(3600);
     (secs > 0).then(|| Duration::from_secs(secs))
 }
 pub fn store(key: &str, bytes: &Arc<[u8]>, mime: &str, h: &HeaderMap, start: Instant) {

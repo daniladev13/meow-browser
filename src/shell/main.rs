@@ -96,8 +96,27 @@ impl CatEngineHost {
         } else {
             "MeowEngine"
         });
-        if !path.is_file() {
-            return Err(format!("CatEngine companion executable not found: {}", path.display()));
+        let worker = current.with_file_name(if cfg!(windows) {
+            "MeowJsWorker.exe"
+        } else {
+            "MeowJsWorker"
+        });
+        if !path.is_file() || !worker.is_file() {
+            // `cargo run`/`cargo build --bin MeowBrowser` не собирают отдельные программы CatEngine.
+            // В отладочной сборке достраиваем их в фоне, чтобы вторая попытка уже работала.
+            let building = Self::build_companions_in_background();
+            let command = "cargo build --bin MeowBrowser --bin MeowEngine --bin MeowJsWorker";
+            return Err(if building {
+                format!(
+                    "CatEngine ещё не собран: {} — идёт сборка в фоне, повторите запрос через минуту (или выполните `{command}`)",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "CatEngine companion executable not found: {} — выполните `{command}`",
+                    path.display()
+                )
+            });
         }
 
         let mut command = Command::new(&path);
@@ -174,6 +193,48 @@ impl CatEngineHost {
             return Err(format!("Could not start CatEngine output reader: {error}"));
         }
         Ok(Self { child, input })
+    }
+
+    /// Только для отладочной сборки из репозитория: запускает `cargo build` для MeowEngine и MeowJsWorker.
+    /// Возвращает true, если сборка идёт (или только что запущена).
+    fn build_companions_in_background() -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        if !cfg!(debug_assertions) {
+            return false;
+        }
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        if !manifest.is_file() {
+            return false;
+        }
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("catengine-build".into())
+            .spawn(move || {
+                let mut command = Command::new("cargo");
+                command
+                    .arg("build")
+                    .arg("--manifest-path")
+                    .arg(&manifest)
+                    .args(["--bin", "MeowEngine", "--bin", "MeowJsWorker"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x08000000);
+                }
+                let _ = command.status();
+                RUNNING.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            RUNNING.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     fn send(&mut self, message: &serde_json::Value) -> std::io::Result<()> {
@@ -320,6 +381,22 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
             "image/png",
             include_bytes!(concat!(env!("OUT_DIR"), "/furry.png")).as_slice().into(),
         ),
+        "furry-blue.png" => (
+            "image/png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/furry-blue.png")).as_slice().into(),
+        ),
+        "furry-green.png" => (
+            "image/png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/furry-green.png")).as_slice().into(),
+        ),
+        "furry-red.png" => (
+            "image/png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/furry-red.png")).as_slice().into(),
+        ),
+        "furry-yellow.png" => (
+            "image/png",
+            include_bytes!(concat!(env!("OUT_DIR"), "/furry-yellow.png")).as_slice().into(),
+        ),
         "guide.html" => (
             "text/html; charset=utf-8",
             include_bytes!("../../frontend/web/guide.html").as_slice().into(),
@@ -327,6 +404,10 @@ fn serve(path: &str) -> Response<Cow<'static, [u8]>> {
         "newtab" => (
             "text/html; charset=utf-8",
             include_bytes!("ui/newtab.html").as_slice().into(),
+        ),
+        "downloads" => (
+            "text/html; charset=utf-8",
+            include_bytes!("ui/downloads.html").as_slice().into(),
         ),
         "history" => (
             "text/html; charset=utf-8",
@@ -501,17 +582,19 @@ fn clip_page_overlays(
     view: &WebView,
     bounds: (f64, f64, f64, f64),
     overlays: &[(f64, f64, f64, f64)],
+    shape: &[(f64, f64, f64, f64)],
     scale: f64,
 ) {
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, RGN_OR,
+        SetWindowRgn,
     };
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     unsafe {
         let hwnd = view.hwnd().0;
-        if overlays.is_empty() {
+        if overlays.is_empty() && shape.is_empty() {
             let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
             return;
         }
@@ -538,6 +621,26 @@ fn clip_page_overlays(
                 let _ = DeleteObject(cutout as _);
             }
         }
+        // Питомец вырезается по контуру (набор прямоугольников без скруглений),
+        // поэтому вокруг него остаётся сама страница, а не фон окна.
+        if !shape.is_empty() {
+            let pet = CreateRectRgn(0, 0, 0, 0);
+            if !pet.is_null() {
+                for &(x, y, width, height) in shape {
+                    let left = ((x - page_x) * scale).floor() as i32;
+                    let top = ((y - page_y) * scale).floor() as i32;
+                    let right = ((x + width - page_x) * scale).ceil() as i32;
+                    let bottom = ((y + height - page_y) * scale).ceil() as i32;
+                    let part = CreateRectRgn(left, top, right.max(left + 1), bottom.max(top + 1));
+                    if !part.is_null() {
+                        let _ = CombineRgn(pet, pet, part, RGN_OR);
+                        let _ = DeleteObject(part as _);
+                    }
+                }
+                let _ = CombineRgn(region, region, pet, RGN_DIFF);
+                let _ = DeleteObject(pet as _);
+            }
+        }
         // Windows owns the region after a successful SetWindowRgn.
         if SetWindowRgn(hwnd, region, 1) == 0 {
             let _ = DeleteObject(region as _);
@@ -550,6 +653,7 @@ fn clip_page_overlays(
     _view: &WebView,
     _bounds: (f64, f64, f64, f64),
     _overlays: &[(f64, f64, f64, f64)],
+    _shape: &[(f64, f64, f64, f64)],
     _scale: f64,
 ) {}
 
@@ -576,6 +680,10 @@ struct App {
     /// Раскрыто меню — панель временно становится выше, чтобы popup не обрезался.
     menu_open: bool,
     overlays: Vec<(f64, f64, f64, f64)>,
+    /// Контур питомца поверх сайта: набор прямоугольников в координатах окна.
+    pet_shape: Vec<(f64, f64, f64, f64)>,
+    /// Масштаб страницы по вкладкам (Ctrl+плюс / Ctrl+минус / Ctrl+0).
+    zoom: std::collections::HashMap<u32, f64>,
     update_release: Option<updater::Release>,
     update_checking: bool,
     update_cancel: Option<Arc<AtomicBool>>,
@@ -611,7 +719,7 @@ impl App {
         raise_toolbar(&self.toolbar);
         if self.active_remote {
             if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active) {
-                clip_page_overlays(&tab.view, self.content_bounds, &self.overlays, self.host.window.scale_factor());
+                clip_page_overlays(&tab.view, self.content_bounds, &self.overlays, &self.pet_shape, self.host.window.scale_factor());
                 raise_page(&tab.view);
             }
         }
@@ -982,7 +1090,7 @@ impl App {
     fn go(&mut self, id: u32, text: &str) {
         let url = util::resolve(text, self.profile.settings.engine);
         if let Some(page) = util::internal_page(&url)
-            && matches!(page, "history" | "bookmarks" | "settings" | "engine")
+            && matches!(page, "downloads" | "history" | "bookmarks" | "settings" | "engine")
         {
             self.open_page(page);
             return;
@@ -1002,7 +1110,7 @@ impl App {
     }
 
     fn open_page(&mut self, page: &str) {
-        if !matches!(page, "history" | "bookmarks" | "settings" | "engine") {
+        if !matches!(page, "downloads" | "history" | "bookmarks" | "settings" | "engine") {
             return;
         }
         let url = util::internal(page);
@@ -1225,6 +1333,7 @@ impl App {
                     t.title.clone()
                 } else {
                     match util::internal_page(&t.url) {
+                        Some("downloads") => "Downloads".into(),
                         Some("history") => "History".into(),
                         Some("bookmarks") => "Закладки".into(),
                         Some("settings") => "Настройки".into(),
@@ -1252,6 +1361,8 @@ impl App {
         let state = serde_json::json!({
             "tabs": tabs,
             "active": self.active,
+            "dlActive": self.downloads.iter().any(|d| d.state == 0),
+            "dlCount": self.downloads.iter().filter(|d| d.state == 0).count(),
             "maximized": self.host.window.is_maximized(),
             "note": self.note.take(),
         });
@@ -1642,13 +1753,30 @@ impl App {
     fn key(&mut self, cmd: &str) {
         match cmd {
             "newtab" | "closetab" | "focusaddr" | "find" | "reload" | "back" | "forward"
-            | "nexttab" | "prevtab" | "reopen" | "bookmark" | "home" => self.ui_command(cmd),
+            | "nexttab" | "prevtab" | "reopen" | "bookmark" | "home" | "history"
+            | "bookmarks" | "settings" | "downloads" | "duplicate" => self.ui_command(cmd),
             // Ctrl+1…9: «tab:1» … «tab:9»; страницы присылают только такие строки.
             c if c.len() == 5
                 && c.starts_with("tab:")
                 && matches!(c.as_bytes()[4], b'1'..=b'9') =>
             {
                 self.ui_command(c)
+            }
+            // Системные горячие клавиши WebView отключены, поэтому масштаб задаётся здесь.
+            "zoomin" | "zoomout" | "zoomreset" => {
+                let active = self.active;
+                if self.active_remote
+                    && let Some(tab) = self.tabs.iter().find(|t| t.id == active)
+                {
+                    let level = self.zoom.entry(active).or_insert(1.0);
+                    *level = match cmd {
+                        "zoomin" => (*level + 0.1).min(3.0),
+                        "zoomout" => (*level - 0.1).max(0.3),
+                        _ => 1.0,
+                    };
+                    *level = (*level * 10.0).round() / 10.0;
+                    let _ = tab.view.zoom(*level);
+                }
             }
             "devtools" => {
                 if self.active_remote
@@ -1666,7 +1794,9 @@ impl App {
     }
 
     fn ipc(&mut self, from: Option<u32>, uri: String, body: String) {
-        if body.len() > 16 * 1024 {
+        // Контур питомца приходит только от доверенного интерфейса и может быть крупнее.
+        let limit = if from.is_none() { 96 * 1024 } else { 16 * 1024 };
+        if body.len() > limit {
             return;
         }
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -1677,6 +1807,9 @@ impl App {
         // Обычные сайты могут только сообщить о горячих клавишах, смене адреса и прогрессе.
         match cmd {
             "find-page" => {
+                if from.is_some() {
+                    return;
+                }
                 let query = msg["query"].as_str().unwrap_or("").chars().take(512).collect::<String>();
                 let forward = msg["forward"].as_bool().unwrap_or(true);
                 if let Some(t) = self.tabs.iter().find(|t| t.id == self.active) {
@@ -1840,12 +1973,27 @@ impl App {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .take(4)
+                .take(8)
                 .filter_map(|rect| {
                     let x = rect["x"].as_f64()?;
                     let y = rect["y"].as_f64()?;
                     let width = rect["width"].as_f64()?;
                     let height = rect["height"].as_f64()?;
+                    ([x, y, width, height].into_iter().all(|v| v.is_finite() && v.abs() <= 32768.0)
+                        && width > 0.0 && height > 0.0)
+                        .then_some((x, y, width, height))
+                })
+                .collect();
+            self.pet_shape = msg["shape"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(600)
+                .filter_map(|rect| {
+                    let rect = rect.as_array()?;
+                    let [x, y, width, height] =
+                        [0, 1, 2, 3].map(|i| rect.get(i).and_then(|v| v.as_f64()));
+                    let (x, y, width, height) = (x?, y?, width?, height?);
                     ([x, y, width, height].into_iter().all(|v| v.is_finite() && v.abs() <= 32768.0)
                         && width > 0.0 && height > 0.0)
                         .then_some((x, y, width, height))
@@ -1950,6 +2098,7 @@ impl App {
                 }
             }
             (Some(tab), "go") => self.go(tab, msg["text"].as_str().unwrap_or("")),
+            (Some(_), "dl-list") => self.push_downloads(),
             (Some(_), "dl-open") | (Some(_), "dl-show") => {
                 if let Some(d) = self
                     .downloads
@@ -2360,7 +2509,7 @@ window.meowDesktop={{
  window:v=>window.ipc.postMessage(JSON.stringify({{cmd:"win",v}})),
  updateSupported:{update_supported},
  version:{version},
- build:15,
+ build:16,
  updateComplete:{update_complete},
  updateFailed:{update_failed},
  listen:fn=>{{window.meowEngineListener=fn}}
@@ -2418,6 +2567,8 @@ window.meowDesktop={{
         profile,
         menu_open: false,
         overlays: Vec::new(),
+        pet_shape: Vec::new(),
+        zoom: std::collections::HashMap::new(),
         update_release: None,
         update_checking: false,
         update_cancel: None,
@@ -2487,7 +2638,16 @@ mod tests {
 
     #[test]
     fn serves_all_browser_images() {
-        for name in ["meow.png", "meow2.png", "furry.png", "assets/furry-transparent.png"] {
+        for name in [
+            "meow.png",
+            "meow2.png",
+            "furry.png",
+            "furry-blue.png",
+            "furry-green.png",
+            "furry-red.png",
+            "furry-yellow.png",
+            "assets/furry-transparent.png",
+        ] {
             let response = serve(name);
             assert_eq!(response.status().as_u16(), 200, "{name}");
             assert_eq!(response.headers().get("Content-Type").unwrap(), "image/png");

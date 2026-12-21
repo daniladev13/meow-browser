@@ -123,7 +123,10 @@ fn pool(local: bool) -> &'static ureq::Agent {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(14)))
-            .user_agent("MeowBrowser/0.15.0")
+            .user_agent(concat!("MeowBrowser/", env!("CARGO_PKG_VERSION")))
+            // Параллельная подгрузка ресурсов одного CDN не должна каждый раз заново открывать TLS-соединения.
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(8)
             .build()
             .into()
     })
@@ -201,7 +204,14 @@ fn fetch_inner(
             | matches!(request.host(), Some(url::Host::Ipv6(a)) if a.is_loopback());
         let mut req = pool(local)
             .get(request.as_str())
-            .header("Accept", "*/*")
+            .header(
+                "Accept",
+                if navigation {
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                } else {
+                    "*/*"
+                },
+            )
             .header("Accept-Language", "en-US,en;q=0.9,uk;q=0.8,ru;q=0.7");
         if let Some(value) = &referer {
             req = req.header("Referer", value.as_str());

@@ -52,7 +52,7 @@ Object.assign(translations.ru,{
  'The experimental renderer may not fully display some websites':'Экспериментальный движок может отображать сайты неполно'
 })
 Object.assign(translations.en,{
- 'Фурри':'Furry','Питомец':'Pet','Показывать питомца поверх страниц и перемещать его по окну браузера':'Show the pet above pages and move it around the browser window','Загрузки':'Downloads','Идёт скачивание':'Download in progress','Готово':'Done','Не удалось скачать':'Download failed',
+ 'Фурри':'Furry','Готово':'Done','Не удалось скачать':'Download failed','Цвет фурри':'Furry color','Цвет маскота и питомца в теме «Фурри»':'Color of the mascot and pet in the Furry theme','Белый':'White','Закрыть остальные':'Close other tabs','Закрыто вкладок':'Tabs closed','Закрыть вкладки справа':'Close tabs to the right','Размер питомца':'Pet size','Насколько крупно показывать питомца':'How large the pet is shown','Маленький':'Small','Обычный':'Medium','Большой':'Large','Синий':'Blue','Зелёный':'Green','Красный':'Red','Жёлтый':'Yellow','Питомец':'Pet','Показывать питомца поверх страниц и перемещать его по окну браузера':'Show the pet above pages and move it around the browser window','Загрузки':'Downloads','Идёт скачивание':'Download in progress',
  'Коты':'Cats','Выберите кота в браузере':'Choose the cat shown in the browser','Рыжий':'Orange','Чёрный':'Black',
  'Руководство по стилю':'Style guide',
  'Быстрые действия':'Quick actions',
@@ -110,21 +110,27 @@ Object.assign(translations.ru,{
  'Meow Browser has been updated':'Браузер обновлён',
  'The update failed. The previous version was restored.':'Не удалось обновить браузер. Предыдущая версия восстановлена.'
 })
-const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:true,pet:false,petPosition:{x:.72,y:.54}}
+const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:true,pet:false,furryColor:'white',petSize:'medium',petPosition:{x:.72,y:.54}}
 const cats={orange:'meow.png',black:'meow2.png'}
+const furryColors={white:'furry.png',blue:'furry-blue.png',green:'furry-green.png',red:'furry-red.png',yellow:'furry-yellow.png'}
+const petSizes={small:.75,medium:1,large:1.4},petSizeNames={small:'Маленький',medium:'Обычный',large:'Большой'}
+const furryColorNames={white:'Белый',blue:'Синий',green:'Зелёный',red:'Красный',yellow:'Жёлтый'}
 const initial=[['Google','https://google.com'],['YouTube','https://youtube.com'],['GitHub','https://github.com'],['Википедия','https://ru.wikipedia.org']].map(([name,url])=>({name,url}))
 function read(k,f){try{return JSON.parse(localStorage.getItem('meow.'+k))??f}catch{return f}}
 function save(k,v){if(preview)return;try{localStorage.setItem('meow.'+k,JSON.stringify(v))}catch{notify('Сохранение недоступно')}}
 const savedPrefs=read('prefs',{})
 if(preview){const params=new URLSearchParams(location.search),themes={normal:'Обычная',dark:'Тёмная',winter:'Зимняя',summer:'Летняя',furry:'Фурри'};savedPrefs.theme=themes[params.get('theme')]||'Обычная';savedPrefs.lang=params.get('lang')==='ru'?'ru':'en'}
-let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options,updatePhase='idle',updatePending=false,updateStatusText=''
+let prefs={...defaults,...savedPrefs,lang:savedPrefs.lang||window.meowSettings?.lang||'en'},marks=read('marks',[]),historyLog=read('history',[]),links=read('links',initial),t,timer,active,choice,options,updatePhase='idle',updatePending=false,updateStatusText='',downloadsItems=[],downloadsPopTimer=0,downloadsWasActive=false
 if(['Светлая','Системная'].includes(prefs.theme))prefs.theme='Обычная'
 if(!['Обычная','Тёмная','Зимняя','Летняя','Фурри'].includes(prefs.theme))prefs.theme=defaults.theme
 if(!prefs.petPosition||!Number.isFinite(prefs.petPosition.x)||!Number.isFinite(prefs.petPosition.y))prefs.petPosition={...defaults.petPosition}
 prefs.petPosition={x:Math.max(0,Math.min(1,prefs.petPosition.x)),y:Math.max(0,Math.min(1,prefs.petPosition.y))}
 if(!cats[prefs.cat])prefs.cat=defaults.cat
+if(!furryColors[prefs.furryColor])prefs.furryColor=defaults.furryColor
+if(!petSizes[prefs.petSize])prefs.petSize=defaults.petSize
 function tr(value){return translations[prefs.lang]?.[value]||value}
 function catSrc(){return cats[prefs.cat]||cats.orange}
+function furrySrc(){return furryColors[prefs.furryColor]||furryColors.white}
 const themeCodes={'Обычная':'normal','Тёмная':'dark','Зимняя':'winter','Летняя':'summer','Фурри':'furry'}
 function themeCode(){return themeCodes[prefs.theme]||'normal'}
 function syncTheme(){nativeSend({cmd:'settings',theme:themeCode()==='normal'?'light':themeCode()})}
@@ -189,13 +195,60 @@ function small(p,name,ico,fn){let b=button(p,'',ico,fn,'mini');b.title=tr(name);
 function notify(s,duration=2200){clearTimeout(timer);$('toast').textContent=tr(s);$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,duration)}
 
 let sentOverlay='[]'
+// Форма питомца по альфа-каналу: нативная страница вырезается только под самим котом,
+// а не под прямоугольником картинки — иначе вокруг него виден фон окна.
+let petMask=null
+function petGeometry(pet){
+ const r=pet.getBoundingClientRect(),nw=pet.naturalWidth||1,nh=pet.naturalHeight||1
+ const scale=Math.min(r.width/nw,r.height/nh),w=nw*scale,h=nh*scale
+ return {x:r.x+(r.width-w)/2,y:r.y+(r.height-h)/2,w,h}
+}
+function buildPetMask(pet,g){
+ if(!pet.complete||!pet.naturalWidth||g.w<2||g.h<2)return null
+ const W=Math.min(400,Math.max(2,Math.round(g.w))),H=Math.min(400,Math.max(2,Math.round(g.h))),key=pet.currentSrc+'|'+W+'x'+H
+ if(petMask?.key===key)return petMask
+ try{
+  const canvas=document.createElement('canvas');canvas.width=W;canvas.height=H
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(pet,0,0,W,H)
+  const px=ctx.getImageData(0,0,W,H).data,bits=new Uint8Array(W*H),step=2,open=new Map(),rects=[]
+  for(let y=0;y<H;y++){
+   const seen=new Set()
+   for(let x=0;x<W;){
+    if(px[(y*W+x)*4+3]<96){x++;continue}
+    let end=x;while(end<W&&px[(y*W+end)*4+3]>=96){bits[y*W+end]=1;end++}
+    if(y%step===0){const id=x+':'+end;seen.add(id);const r=open.get(id);if(r)r[3]+=step;else open.set(id,[x,y,end-x,step])}
+    x=end
+   }
+   if(y%step===0)for(const [id,r] of open)if(!seen.has(id)){rects.push(r);open.delete(id)}
+  }
+  for(const r of open.values())rects.push(r)
+  petMask={key,W,H,bits,rects}
+ }catch{petMask={key,W,H,bits:null,rects:null}}
+ return petMask
+}
+function petShape(){
+ const pet=$('furry-pet');if(!pet||pet.hidden)return []
+ const g=petGeometry(pet);if(!(g.w>0&&g.h>0))return []
+ const m=buildPetMask(pet,g)
+ if(!m?.rects||m.rects.length>600)return [[g.x,g.y,g.w,g.h].map(v=>Math.round(v*100)/100)]
+ const sx=g.w/m.W,sy=g.h/m.H
+ return m.rects.map(([x,y,w,h])=>[g.x+x*sx,g.y+y*sy,w*sx,h*sy].map(v=>Math.round(v*100)/100))
+}
+// Точка принадлежит коту, только если под ней непрозрачный пиксель картинки.
+function petHit(x,y){
+ const pet=$('furry-pet');if(!pet||pet.hidden)return false
+ const g=petGeometry(pet);if(x<g.x||y<g.y||x>=g.x+g.w||y>=g.y+g.h)return false
+ const m=buildPetMask(pet,g);if(!m?.bits)return true
+ const mx=Math.min(m.W-1,Math.floor((x-g.x)/g.w*m.W)),my=Math.min(m.H-1,Math.floor((y-g.y)/g.h*m.H))
+ return m.bits[my*m.W+mx]===1
+}
 function updateOverlay(){
  if(!desktop)return
  const rects=[menu,pageContextMenu,$('matches'),...document.querySelectorAll('dialog[open]')].filter(node=>!node.hidden).map(node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height}})
- const pet=$('furry-pet');if(pet&&!pet.hidden){const r=pet.getBoundingClientRect();if(r.width>0&&r.height>0)rects.push({x:r.x,y:r.y,width:r.width,height:r.height})}
- const serialized=JSON.stringify(rects)
+ const shape=petShape()
+ const serialized=JSON.stringify([rects,shape])
  if(serialized===sentOverlay)return
- sentOverlay=serialized;nativeSend({cmd:'ui-overlay',rects})
+ sentOverlay=serialized;nativeSend({cmd:'ui-overlay',rects,shape})
 }
 function dismiss(){if(active)active.setAttribute('aria-expanded','false');active?.removeAttribute('aria-activedescendant');active=null;choice=-1;$('matches').hidden=true;$('list').replaceChildren();$('links').hidden=!prefs.links;updateOverlay()}
 const motionEnabled=()=>prefs.motion&&!matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -283,9 +336,17 @@ function persist(){
 function fresh(u=home){return {entries:[u],pos:0,draft:'',pinned:false}}
 function create(u=home,obj=fresh(u)){if(tabs.length>=512){notify('Достигнут предел вкладок');return}tabs.push(obj);if(obj.pinned)tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));t=obj;draw();if(u===home&&innerWidth>760&&window===window.top)q.focus({preventScroll:true})}
 function remove(x){let i=tabs.indexOf(x);if(i<0)return;closed.unshift(x);closed.splice(12);tabs.splice(i,1);if(!tabs.length){persist();if(desktop?.window)desktop.window('close');else window.close();return}if(x===t)t=tabs[Math.min(i,tabs.length-1)];draw();persist()}
+// Закрывает сразу несколько вкладок; все они попадают в список «Вернуть закрытую».
+function closeTabs(keep,test){
+ const doomed=tabs.filter(test);if(!doomed.length)return
+ closed.unshift(...doomed.reverse());closed.splice(12)
+ for(const x of doomed)tabs.splice(tabs.indexOf(x),1)
+ if(!tabs.includes(t))t=keep
+ draw();notify(tr('Закрыто вкладок')+': '+doomed.length)
+}
 function reopen(){if(closed.length)create('',closed.shift())}
 function switchTab(x){if(x===t)return;t=x;draw()}
-function tabMenu(node,x){popup(node,[[x.pinned?'Открепить':'Закрепить','pin',()=>{x.pinned=!x.pinned;tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));renderTabs();persist()}],['Дублировать','copy',()=>create(x.entries[x.pos])],['Закрыть вкладку','x',()=>remove(x)],['Вернуть закрытую','reload',closed.length?reopen:null]],true)}
+function tabMenu(node,x){popup(node,[[x.pinned?'Открепить':'Закрепить','pin',()=>{x.pinned=!x.pinned;tabs.sort((a,b)=>Number(b.pinned)-Number(a.pinned));renderTabs();persist()}],['Дублировать','copy',()=>create(x.entries[x.pos])],['Закрыть вкладку','x',()=>remove(x)],['Закрыть остальные','x',tabs.some(o=>o!==x&&!o.pinned)?()=>closeTabs(x,o=>o!==x&&!o.pinned):null],['Закрыть вкладки справа','x',tabs.slice(tabs.indexOf(x)+1).some(o=>!o.pinned)?()=>closeTabs(x,o=>tabs.indexOf(o)>tabs.indexOf(x)&&!o.pinned):null],['Вернуть закрытую','reload',closed.length?reopen:null]],true)}
 const strip=$('tabs'),tabNodes=new Map()
 const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)')
 let initialized=false,observedTab=null
@@ -370,7 +431,7 @@ function visit(v){
  t.draft='';draw()
 }
 function applyCat(){
- const furry=themeCode()==='furry',src=furry?'furry.png':catSrc(),logo=$('logo'),fav=document.querySelector('link[rel~="icon"]')
+ const furry=themeCode()==='furry',src=furry?furrySrc():catSrc(),logo=$('logo'),fav=document.querySelector('link[rel~="icon"]')
  if(logo&&logo.getAttribute('src')!==src)logo.setAttribute('src',src)
  if(logo){logo.classList.toggle('furry-logo',furry);logo.hidden=furry&&!!prefs.pet;logo.alt=furry?'Furry mascot':'Meow'}
  if(fav&&fav.getAttribute('href')!==catSrc())fav.setAttribute('href',catSrc())
@@ -385,12 +446,14 @@ function positionFurryPet(){
 function syncFurryPet(){
  const pet=$('furry-pet');if(!pet)return
  pet.hidden=!(themeCode()==='furry'&&!!prefs.pet)
+ if(pet.getAttribute('src')!==furrySrc())pet.setAttribute('src',furrySrc())
  if(!pet.hidden)positionFurryPet()
  updateOverlay()
 }
 function apply(){
  applyLocale();applyCat()
  const theme=themeCode(),dark=theme==='dark'
+ document.documentElement.style.setProperty('--pet-scale',String(petSizes[prefs.petSize]||1))
  document.documentElement.dataset.theme=theme
  document.documentElement.classList.toggle('remote-pet',!!desktop&&!!t&&!!host(current())&&theme==='furry'&&!!prefs.pet)
  const guide=document.querySelector('.guide-frame')
@@ -450,7 +513,7 @@ function aboutPage(){
  mark.src=catSrc();mark.alt='Meow'
  const name=el(identity,'div')
  el(name,'h1','','Meow Browser')
- el(name,'p','about-build','v'+(desktop?.version||'0.15.0')+' · build '+(desktop?.build||15))
+ el(name,'p','about-build','v'+(desktop?.version||'0.16.0')+' · build '+(desktop?.build||16))
  if(desktop){
   const card=el(shell,'div','about-update-card'),detail=el(card,'div','about-update-detail')
   el(detail,'h2','','Обновления')
@@ -463,11 +526,11 @@ function aboutPage(){
  button(links,'Руководство по стилю','about',()=>visit('meow://guide'),'soft about-guide')
 }
 const newsRequests=new Set(),newsResults=new Map()
-function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.15.0')+'.'+lang}
+function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.16.0')+'.'+lang}
 function appendReleaseHighlights(target,html){
  const template=document.createElement('template');template.innerHTML=html
  const source=template.content.querySelector('main')
- if(!source||source.dataset.version!==(desktop?.version||'0.15.0'))return false
+ if(!source||source.dataset.version!==(desktop?.version||'0.16.0'))return false
  const allowed=new Set(['SECTION','ARTICLE','H2','H3','H4','P','UL','OL','LI','STRONG','EM','CODE','PRE','BR'])
  let count=0
  function append(parent,node,depth){
@@ -482,7 +545,7 @@ function appendReleaseHighlights(target,html){
 }
 function updatePage(){
  const shell=el(page,'div','news-page'),hero=el(shell,'div','news-hero'),copy=el(hero,'div')
- el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.15.0'))
+ el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.16.0'))
  el(copy,'h1','','Meow стал ещё лучше');el(copy,'p','','Вы используете последнюю установленную версию.')
  button(copy,'Начать работу','home',()=>visit(home),'primary')
  const mark=el(hero,'img','news-logo');mark.src=catSrc();mark.alt='Meow'
@@ -692,6 +755,8 @@ function settings(r,existing=null){
  ['settings','lang','Язык','Язык интерфейса браузера',['en','ru']],
  ['settings/appearance','theme','Тема','Цветовая палитра и сезонные детали оформления',['Обычная','Тёмная','Зимняя','Летняя','Фурри']],
  ['settings/appearance','pet','Питомец','Показывать питомца поверх страниц и перемещать его по окну браузера'],
+ ['settings/appearance','furryColor','Цвет фурри','Цвет маскота и питомца в теме «Фурри»',Object.keys(furryColors)],
+ ['settings/appearance','petSize','Размер питомца','Насколько крупно показывать питомца',Object.keys(petSizes)],
  ['settings/appearance','cat','Коты','Выберите кота в браузере',['orange','black']],
  ['settings/appearance','motion','Отклик кнопок','Плавная подсветка при наведении и нажатии'],
  ['settings/appearance','tabMotion','Анимация вкладок','Плавное открытие и закрытие'],
@@ -709,12 +774,12 @@ function settings(r,existing=null){
  for(let [key,k,name,desc,values] of rows){
  if(filter.value?!((tr(name)+' '+tr(desc)).toLowerCase().includes(filter.value.toLowerCase())):key!==r)continue
  let row=el(group,'div','setting'),txt=el(row,'div');el(txt,'strong','',name);el(txt,'small','',desc)
- row.dataset.setting=k;row.hidden=k==='pet'&&themeCode()!=='furry'
+ row.dataset.setting=k;row.hidden=(k==='pet'||k==='furryColor'||k==='petSize')&&themeCode()!=='furry'
  let control
  if(values){
   control=el(row,'select')
   for(let v of values){
-   const label=k==='lang'?(v==='en'?'English':'Русский'):k==='renderer'?(v==='webview'?'WebView engine':'Experimental CatEngine'):k==='cat'?(v==='orange'?'Рыжий':'Чёрный'):k==='theme'?tr(v):v
+   const label=k==='lang'?(v==='en'?'English':'Русский'):k==='renderer'?(v==='webview'?'WebView engine':'Experimental CatEngine'):k==='cat'?(v==='orange'?'Рыжий':'Чёрный'):k==='furryColor'?tr(furryColorNames[v]):k==='petSize'?tr(petSizeNames[v]):k==='theme'?tr(v):v
    const option=el(control,'option','',label);option.value=v
   }
   control.value=prefs[k];control.onchange=()=>change(control.value)
@@ -733,7 +798,8 @@ function settings(r,existing=null){
   }
   if(k==='cat'){draw();return}
    if(k==='pet'){apply();control.setAttribute('aria-checked',String(value));return}
-   if(k==='theme'){syncTheme();apply();const pet=group.querySelector('[data-setting="pet"]');if(pet)pet.hidden=themeCode()!=='furry';return}
+   if(k==='furryColor'||k==='petSize'){apply();return}
+   if(k==='theme'){syncTheme();apply();group.querySelectorAll('[data-setting="pet"],[data-setting="furryColor"],[data-setting="petSize"]').forEach(node=>{node.hidden=themeCode()!=='furry'});return}
   if(k==='renderer'){
    draw()
    if(value==='catengine')notify('Экспериментальный движок может отображать сайты неполно')
@@ -816,6 +882,12 @@ for(let input of [q,a]){
 }
 q.onclick=()=>suggest(q);a.onfocus=()=>{a.select();suggest(a,true);choice=-1;options?.forEach(x=>x.node.setAttribute('aria-selected','false'));a.removeAttribute('aria-activedescendant')}
 a.onblur=()=>{a.value=displayAddress(current())}
+// Alt+Enter в строке поиска или адреса открывает результат в новой вкладке.
+for(const input of [a,q])input.addEventListener('keydown',e=>{
+ if(e.key!=='Enter'||!e.altKey||e.ctrlKey||e.metaKey||!input.value.trim())return
+ e.preventDefault();e.stopImmediatePropagation()
+ const value=input===q&&choice>=0&&options?.[choice]?options[choice].url:input.value;dismiss();create();visit(value)
+},true)
 $('search').onsubmit=e=>{e.preventDefault();const value=active===q&&choice>=0?options[choice].url:q.value;if(value.trim())visit(value)}
 $('extra').onclick=()=>popup($('extra'),Object.keys(engines).map(e=>[e,e===prefs.engine?'check':'find',()=>{prefs.engine=e;save('prefs',prefs);apply();q.focus();notify(tr('Поиск ·')+' '+e)}]),true)
 $('add').onclick=()=>create();$('red').onclick=()=>{hide();if(desktop?.window)desktop.window('close');else window.close()}
@@ -823,6 +895,22 @@ $('green').onclick=()=>{$('green').title=tr($('frame').classList.toggle('full')?
 $('yellow').onclick=()=>{$('frame').hidden=true;$('restore').hidden=false}
 $('restore').onclick=()=>{$('frame').hidden=false;$('restore').hidden=true}
 $('home').onclick=()=>visit(home);$('book').onclick=()=>visit('meow://bookmarks')
+function closeDownloadsPop(){const pop=$('downloads-pop');if(!pop.hidden)pop.hidden=true;$('downloads').setAttribute('aria-expanded','false')}
+function openDownloadsPop(count){
+ const pop=$('downloads-pop'),list=$('downloads-pop-list');list.textContent=''
+ const card=el(list,'div','downloads-pop-card')
+ const icon=el(card,'div','download-pop-icon');icon.innerHTML='<svg viewBox="0 0 24 24"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>'
+ const copy=el(card,'div','download-pop-copy')
+ el(copy,'div','download-pop-name',count===1?'Загрузка файла':'Загрузки · '+count)
+ el(copy,'div','download-pop-status','Идёт скачивание')
+ const open=el(card,'button','download-pop-open','');open.title=tr('Загрузки');open.setAttribute('aria-label',tr('Загрузки'));open.innerHTML='<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';open.onclick=()=>{closeDownloadsPop();visit('meow://downloads')}
+ pop.hidden=false;$('downloads').setAttribute('aria-expanded','true');clearTimeout(downloadsPopTimer);downloadsPopTimer=setTimeout(closeDownloadsPop,5000)
+}
+$('downloads').onclick=e=>{
+ e.stopPropagation()
+ if(!$('downloads-pop').hidden){closeDownloadsPop();visit('meow://downloads');return}
+ openDownloadsPop(Math.max(1,Number(downloadsItems.length||0)))
+}
 $('side').onclick=()=>popup($('side'),['bookmarks','history','settings'].map(k=>[...routes[k],()=>visit('meow://'+k)]),true)
 $('more').onclick=()=>popup($('more'),[
  ['heading','Быстрые действия'],
@@ -849,7 +937,7 @@ $('fav').onclick=()=>{let url=current(),i=marks.findIndex(m=>m.url===url);if(i<0
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(current());notify('Адрес скопирован')}catch{a.focus();a.select();notify('Нажмите Ctrl+C')}}
 $('info').onclick=()=>notify(host(current())?tr('Внешняя страница ·')+' '+host(current()):tr('Локальная страница Meow'))
 $('tablist').onclick=()=>popup($('tablist'),tabs.map(x=>[title(x.entries[x.pos]),x===t?'check':'panel',()=>switchTab(x)]).concat([[],['Вернуть закрытую','reload',closed.length?reopen:null]]))
-document.onpointerdown=e=>{if(!pageContextMenu.hidden&&!pageContextMenu.contains(e.target))hidePageContext();if(!menu.hidden&&menu.anchor?.contains(e.target))return;if(!e.target.closest('#menu,#matches,#box,#addr')&&!menu.anchor?.contains(e.target))hide();if((e.target===q||e.target===a)&&!menu.hidden)hide()}
+document.onpointerdown=e=>{if(!e.target.closest('#downloads-wrap'))closeDownloadsPop();if(!pageContextMenu.hidden&&!pageContextMenu.contains(e.target))hidePageContext();if(!menu.hidden&&menu.anchor?.contains(e.target))return;if(!e.target.closest('#menu,#matches,#box,#addr')&&!menu.anchor?.contains(e.target))hide();if((e.target===q||e.target===a)&&!menu.hidden)hide()}
 $('tabs').addEventListener('wheel',e=>{
  const bar=e.currentTarget
  if(bar.scrollWidth>bar.clientWidth&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();bar.scrollLeft+=e.deltaY}
@@ -863,32 +951,36 @@ menu.onkeydown=e=>{
 }
 document.onfocusin=e=>{if(active&&e.target!==active&&!e.target.closest('#box,#matches'))dismiss()}
 window.addEventListener('meow-settings',apply)
-// Перетаскиваемый питомец: позиция хранится в долях доступного размера окна.
+// Перетаскиваемый питомец: берётся только за самого кота (по непрозрачным пикселям),
+// остальная область картинки не перехватывает клики. Позиция хранится в долях окна.
 {
- const pet=$('furry-pet');let drag=null,overlayFrame=0
- pet.addEventListener('load',()=>{positionFurryPet();updateOverlay()})
+ const pet=$('furry-pet'),root=document.documentElement;let drag=null,overlayFrame=0,swallowClick=false
+ pet.addEventListener('load',()=>{petMask=null;positionFurryPet();updateOverlay()})
  const clamp=(value,min,max)=>Math.max(min,Math.min(max,value))
- pet.addEventListener('pointerdown',e=>{
-  if(e.button!==0||pet.hidden)return
+ const stop=()=>{
+  if(!drag)return
+  drag=null;root.classList.remove('pet-drag');save('prefs',prefs);updateOverlay()
+  setTimeout(()=>{swallowClick=false},60)
+ }
+ window.addEventListener('pointerdown',e=>{
+  if(e.button!==0||pet.hidden||!petHit(e.clientX,e.clientY))return
   const r=pet.getBoundingClientRect(),frame=$('frame').getBoundingClientRect()
-  drag={id:e.pointerId,x:e.clientX,y:e.clientY,left:r.left-frame.left,top:r.top-frame.top,moved:false}
-  pet.setPointerCapture(e.pointerId);pet.classList.add('dragging');e.preventDefault()
- })
- pet.addEventListener('pointermove',e=>{
-  if(!drag||drag.id!==e.pointerId)return
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,left:r.left-frame.left,top:r.top-frame.top};swallowClick=true
+  root.classList.add('pet-drag');e.preventDefault();e.stopPropagation()
+ },true)
+ window.addEventListener('pointermove',e=>{
+  if(!drag){root.classList.toggle('pet-hover',!pet.hidden&&e.buttons===0&&petHit(e.clientX,e.clientY));return}
+  if(drag.id!==e.pointerId)return
   const frame=$('frame').getBoundingClientRect(),maxX=Math.max(0,frame.width-pet.offsetWidth),maxY=Math.max(0,frame.height-pet.offsetHeight)
   const left=clamp(drag.left+e.clientX-drag.x,0,maxX),top=clamp(drag.top+e.clientY-drag.y,0,maxY)
-  if(Math.abs(e.clientX-drag.x)+Math.abs(e.clientY-drag.y)>2)drag.moved=true
   pet.style.left=left+'px';pet.style.top=top+'px'
   prefs.petPosition={x:maxX?left/maxX:0,y:maxY?top/maxY:0}
   if(!overlayFrame)overlayFrame=requestAnimationFrame(()=>{overlayFrame=0;updateOverlay()})
- })
- const finish=e=>{
-  if(!drag||drag.id!==e.pointerId)return
-  drag=null;pet.classList.remove('dragging');save('prefs',prefs);updateOverlay()
- }
- pet.addEventListener('pointerup',finish);pet.addEventListener('pointercancel',finish)
- pet.addEventListener('lostpointercapture',()=>{if(drag){drag=null;pet.classList.remove('dragging');save('prefs',prefs);updateOverlay()}})
+ },true)
+ window.addEventListener('pointerup',e=>{if(drag?.id===e.pointerId)stop()},true)
+ window.addEventListener('pointercancel',e=>{if(drag?.id===e.pointerId)stop()},true)
+ window.addEventListener('blur',stop)
+ window.addEventListener('click',e=>{if(swallowClick){e.preventDefault();e.stopPropagation()}},true)
  window.addEventListener('resize',()=>{positionFurryPet();updateOverlay()})
 }
 // Desktop host: native pages stay outside the trusted HTML renderer.
@@ -1102,6 +1194,16 @@ function attachSurfaceInput(){
 }
 window.meowState=state=>{
  if(state.note)notify(state.note)
+ const downloadsCount=Number(state.dlCount||0)
+ const downloadsButton=$('downloads'),badge=$('downloads-badge')
+ downloadsButton.classList.toggle('active',downloadsCount>0)
+ badge.hidden=downloadsCount<=0
+ badge.textContent=downloadsCount>9?'9+':String(downloadsCount)
+ downloadsButton.title=downloadsCount>0?tr('Загрузки')+' · '+downloadsCount:tr('Загрузки')
+ downloadsButton.setAttribute('aria-label',downloadsButton.title)
+ if(downloadsCount>0&&!downloadsWasActive){openDownloadsPop(downloadsCount)}
+ else if(downloadsCount===0&&downloadsWasActive){setTimeout(closeDownloadsPop,900)}
+ downloadsWasActive=downloadsCount>0
  const byId=new Map((state.tabs||[]).filter(x=>Number.isSafeInteger(x.uiId)).map(x=>[x.uiId,x]))
  for(const tab of tabs){
   const native=byId.get(tabId(tab))
@@ -1159,6 +1261,8 @@ window.meowBrowserCommand=command=>{
  else if(command==='reopen')reopen()
  else if(command==='bookmark')$('fav').click()
  else if(command==='home')visit(home)
+ else if(command==='history'||command==='bookmarks'||command==='settings'||command==='downloads')visit('meow://'+command)
+ else if(command==='duplicate'){if(t)create(current())}
  else if(/^tab:[1-9]$/.test(command)){const n=+command[4];switchTab(n===9?tabs[tabs.length-1]:tabs[n-1]||t)}
  else if(command==='address'){a.focus();a.select()}
  else if(command==='next'||command==='previous')switchTab(tabs[(tabs.indexOf(t)+(command==='next'?1:-1)+tabs.length)%tabs.length])

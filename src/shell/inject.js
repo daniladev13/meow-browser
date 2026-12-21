@@ -20,7 +20,14 @@
    if(k==='t')v=e.shiftKey?'reopen':'newtab';
    else if(k==='w')v='closetab';else if(k==='l')v='focusaddr';
    else if(k==='f')v='find';
+   else if(k==='='||k==='+')v='zoomin';
+   else if(k==='-'||k==='_')v='zoomout';
+   else if(k==='0')v='zoomreset';
    else if(k==='r')v='reload';else if(k==='tab')v=e.shiftKey?'prevtab':'nexttab';else if(k==='j')v='downloads';
+   else if(k==='h'&&!e.shiftKey)v='history';
+   else if(k==='o'&&e.shiftKey)v='bookmarks';
+   else if(k===','&&!e.shiftKey)v='settings';
+   else if(k==='k'&&e.shiftKey)v='duplicate';
    else if(k==='d'&&!e.shiftKey)v='bookmark';
    else if(k==='i'&&e.shiftKey)v='devtools';
    else if(!e.shiftKey&&k.length===1&&k>='1'&&k<='9')v='tab:'+k;
@@ -33,7 +40,7 @@
   if(v){
    e.preventDefault();e.stopPropagation();
    // Зажатая клавиша не должна открывать десятки вкладок; листать вкладки можно.
-   if(e.repeat&&v!=='nexttab'&&v!=='prevtab')return;
+   if(e.repeat&&!['nexttab','prevtab','zoomin','zoomout'].includes(v))return;
    post({cmd:'key',v});
   }
  },true);

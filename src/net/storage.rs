@@ -25,7 +25,8 @@ fn file() -> std::path::PathBuf {
 fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(|| {
         let mut value = Store::default();
-        if let Ok(text) = fs::read_to_string(file())
+        if !cfg!(test)
+            && let Ok(text) = fs::read_to_string(file())
             && let Ok(restored) = serde_json::from_str::<Store>(&text)
         { value = restored; }
         Mutex::new(value)
@@ -33,6 +34,9 @@ fn store() -> &'static Mutex<Store> {
 }
 
 fn persist(store: &Store) {
+    if cfg!(test) {
+        return;
+    }
     if let Ok(text) = serde_json::to_string(store) {
         let path = file();
         if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }

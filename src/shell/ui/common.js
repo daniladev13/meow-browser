@@ -49,7 +49,7 @@ const dict={
   totalDownloads:'Всего загрузок',noDownloadMatches:'Загрузки не найдены'
  }
 };
-const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.15.0'};
+const initial=window.meowSettings||{theme:'light',lang:'en',engine:'google',version:'0.16.0'};
 window.M=(key,...args)=>{
  const table=dict[(window.meowSettings||initial).lang]||dict.en;
  let s=table[key]??dict.en[key]??key;
