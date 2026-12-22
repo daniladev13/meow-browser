@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use winchild::Child;
 
-const LIMIT: usize = 192 * 1024 * 1024;
+const LIMIT: usize = 320 * 1024 * 1024;
 const FAIL: &str = "Процесс JavaScript завершился. Последний кадр сохранён.";
 pub(super) enum Event {
     Click(u32),
@@ -147,7 +147,7 @@ impl Job {
         let mut media_store=std::sync::Arc::new(super::media::MediaStore::default());
         let mut timer: Option<Instant> = None;
         let initial_timeout = if super::remote(&self.url) {
-            Duration::from_secs(12)
+            Duration::from_secs(18)
         } else {
             Duration::from_secs(3)
         };
@@ -218,7 +218,7 @@ impl Job {
                         self.ticks.fetch_add(1, Ordering::Relaxed);
                     }
                     pending = true;
-                    request_timeout = Duration::from_secs(3);
+                    request_timeout = if super::remote(&self.url) {Duration::from_secs(6)}else{Duration::from_secs(3)};
                     deadline = Instant::now() + request_timeout;
                 }
             }

@@ -157,7 +157,7 @@ pub fn box_metrics(style:&super::Style,available:f32)->BoxMetrics {
     let height=|v:Length|if v.fraction==0.{Some(v.px)}else{None};
     let hpad=if b.border_box{padding[0]+padding[2]+border[0]+border[2]}else{0.};
     let declared_height=b.height.and_then(height);
-    let mut h=declared_height.unwrap_or(0.);
+    let mut h=declared_height.unwrap_or_else(||style.aspect_ratio.map(|ratio|(width+adjustment)/ratio).unwrap_or(0.));
     if let Some(max)=b.max_height.and_then(height){h=h.min(max)}
     if let Some(min)=b.min_height.and_then(height){h=h.max(min)}
     let content_height=(h-hpad).clamp(0.,4096.);

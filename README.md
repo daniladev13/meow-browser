@@ -18,9 +18,10 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
   remains resizable by its edges.
 - Website rendering is selectable: the system WebView is the default; CatEngine
   is a separate native Rust renderer with its own HTML/CSS/layout pipeline and
-  isolated QuickJS worker. When CatEngine is selected, website content stays in
-  CatEngine: unsupported features are not silently forwarded to the system
-  WebView. The browser chrome remains the existing `frontend/web/` interface.
+  isolated QuickJS worker. The configurable YouTube compatibility setting routes
+  YouTube and its Google sign-in pages through the system WebView, with a visible
+  WebView indicator in the address bar. Other websites use the selected renderer.
+  The browser chrome remains the existing `frontend/web/` interface.
 - Downloads are saved to the system Downloads folder without overwriting
   existing files.
 - Ad and tracker blocking: top-level navigation to listed hosts is refused, and
@@ -71,10 +72,10 @@ WebView (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) or CatEngi
   pipeline to platform media playback. Full Shadow DOM, advanced layout, live
   streaming, service workers, DRM and full session parity still need work.
 - The system WebView remains available as the other renderer and is still used
-  for the browser chrome. Selecting CatEngine does not transfer website content
-  to that WebView as a fallback.
-- Memory limits remain explicit: the QuickJS runtime is capped at 24 MiB and the
-  isolated worker process at 192 MiB. Added compatibility paths use bounded
+  for the browser chrome. The YouTube compatibility setting can be disabled in
+  Settings → Page renderer to test YouTube directly in CatEngine.
+- Memory limits remain explicit: the QuickJS runtime is capped at 128 MiB and the
+  isolated worker process at 320 MiB. Added compatibility paths use bounded
   queues, node counts, stylesheet transfer, request counts, and response sizes.
 
 ## Project structure

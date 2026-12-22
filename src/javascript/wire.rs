@@ -8,7 +8,7 @@ pub const TICK: u8 = 5;
 pub const UNCHANGED: u8 = 6;
 pub const NETWORK: u8 = 7;
 pub const NO_TIMER: u32 = u32::MAX;
-const MAX_START_BYTES:usize=12*1024*1024;
+const MAX_START_BYTES:usize=32*1024*1024;
 const MAGIC: &[u8; 4] = b"MWJ2";
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -30,7 +30,7 @@ fn valid(kind: u8, n: usize) -> bool {
         TICK => n == 0,
         UNCHANGED => n == 4,
         FAILURE => (1..=4096).contains(&n),
-        NETWORK => (1..=2 * 1024 * 1024).contains(&n),
+        NETWORK => (1..=8 * 1024 * 1024).contains(&n),
         _ => false,
     }
 }
@@ -95,7 +95,8 @@ mod tests {
         assert!(send(Vec::new(), route, START, &vec![0; MAX_START_BYTES]).is_ok());
         assert!(send(Vec::new(), route, START, &vec![0; MAX_START_BYTES + 1]).is_err());
         assert!(send(Vec::new(), route, NETWORK, b"[]").is_ok());
-        assert!(send(Vec::new(), route, NETWORK, &[0; 2 * 1024 * 1024 + 1]).is_err());
+        assert!(send(Vec::new(), route, NETWORK, &[0; 8 * 1024 * 1024]).is_ok());
+        assert!(send(Vec::new(), route, NETWORK, &[0; 8 * 1024 * 1024 + 1]).is_err());
     }
     #[test]
     fn rejects_bad_version_route_type_size_and_truncation() {

@@ -1,5 +1,5 @@
 // Evaluated once per document. Only JSON crosses the renderer boundary.
-((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument,parseCssDeclarations,parseCssRules,queryCssDOM,initialStorage="{}") => {
+((input,address="",styleInput="[]",recoverErrors=false,initialCookies="",httpOnlyCookies=[],colorScheme="light",parseHTML,randomBytes,resolveURL,parseDocument,parseCssDeclarations,parseCssRules,queryCssDOM,initialStorage="{}",encodeBinary,decodeBinary) => {
   // QuickJS builds used by older packaged runtimes do not expose every ES2022
   // helper. Install small spec-compatible fallbacks before page code runs.
   if (!Array.prototype.at) Object.defineProperty(Array.prototype,"at",{
@@ -93,7 +93,7 @@
   const customDefinitions=new Map(),customWaiters=new Map(),customUpgraded=new WeakSet(),customConnected=new WeakSet(),constructionStack=[],shadowRoots=new WeakMap();
   let networkSerial = 0, networkTotal = 0;
   // Time comes from Rust's monotonic clock. A timer never owns a native thread.
-  let now = 0, timerSerial = 0;
+  let now = 0, timerSerial = 0, runningTimer = null;
   const timers = new Map();
   const addTimer = (fn, delay, repeat, args, animation = false) => {
     if(typeof fn !== "function") throw TypeError("Expected a timer callback");
@@ -110,10 +110,37 @@
   globalThis.clearTimeout = globalThis.clearInterval = clearTimer;
   globalThis.requestAnimationFrame = fn => addTimer(fn, 16, false, [], true);
   globalThis.cancelAnimationFrame = clearTimer;
-  globalThis.performance = {now: () => now};
+  const timeOrigin=Date.now();
+  const navigationTiming={name:String(address||""),entryType:"navigation",startTime:0,duration:0,type:"navigate",redirectCount:0,
+    fetchStart:0,responseStart:0,responseEnd:0,domInteractive:0,domContentLoadedEventStart:0,domContentLoadedEventEnd:0,domComplete:0,loadEventStart:0,loadEventEnd:0};
+  const performanceEntries=[];
+  const performanceObservers=new Set();
+  function performanceEntry(entry){
+    performanceEntries.push(entry);if(performanceEntries.length>256)performanceEntries.shift();
+    for(const observer of performanceObservers)observer._record(entry);
+    return entry;
+  }
+  globalThis.performance={now:()=>now,timeOrigin,get timing(){return {navigationStart:timeOrigin,responseStart:timeOrigin,responseEnd:timeOrigin,domInteractive:navigationTiming.domInteractive?timeOrigin+navigationTiming.domInteractive:0,domContentLoadedEventStart:navigationTiming.domContentLoadedEventStart?timeOrigin+navigationTiming.domContentLoadedEventStart:0,loadEventEnd:navigationTiming.loadEventEnd?timeOrigin+navigationTiming.loadEventEnd:0}},
+    getEntries(){return [{...navigationTiming},...performanceEntries]},
+    getEntriesByType(type){return this.getEntries().filter(entry=>entry.entryType===String(type))},
+    getEntriesByName(name,type){return this.getEntries().filter(entry=>entry.name===String(name)&&(type===undefined||entry.entryType===type))},
+    mark(name,options={}){return performanceEntry({name:String(name),entryType:"mark",startTime:Math.max(0,Number(options.startTime??now)),duration:0,detail:options.detail??null})},
+    measure(name,start,end){const point=(value,fallback)=>{if(value===undefined)return fallback;if(typeof value==="number")return value;const entry=performance.getEntriesByName(value,"mark").at(-1);if(!entry)throw new DOMException("Unknown performance mark","SyntaxError");return entry.startTime};let from,to,detail=null;if(start&&typeof start==="object"){from=point(start.start,0);to=point(start.end,start.duration===undefined?now:from+Number(start.duration));detail=start.detail??null}else{from=point(start,0);to=point(end,now)}return performanceEntry({name:String(name),entryType:"measure",startTime:from,duration:Math.max(0,to-from),detail})},
+    clearMarks(name){for(let i=performanceEntries.length-1;i>=0;i--)if(performanceEntries[i].entryType==="mark"&&(name===undefined||performanceEntries[i].name===String(name)))performanceEntries.splice(i,1)},
+    clearMeasures(name){for(let i=performanceEntries.length-1;i>=0;i--)if(performanceEntries[i].entryType==="measure"&&(name===undefined||performanceEntries[i].name===String(name)))performanceEntries.splice(i,1)},
+    clearResourceTimings(){},setResourceTimingBufferSize(){},toJSON(){return {timeOrigin}}
+  };
   globalThis.queueMicrotask = fn => {
     if(typeof fn !== "function") throw TypeError("Expected a microtask callback");
     Promise.resolve().then(fn);
+  };
+  globalThis.PerformanceObserver=class PerformanceObserver{
+    static get supportedEntryTypes(){return ["navigation","mark","measure"]}
+    constructor(callback){if(typeof callback!=="function")throw TypeError("Expected observer callback");this.callback=callback;this.entryTypes=new Set();this.pending=[];this.scheduled=false}
+    observe(options={}){this.entryTypes=new Set(options.entryTypes||[options.type].filter(Boolean));if(performanceObservers.size>=32&&!performanceObservers.has(this))throw RangeError("Observer limit");performanceObservers.add(this);if(options.buffered)for(const entry of performance.getEntries())this._record(entry)}
+    disconnect(){performanceObservers.delete(this);this.pending.length=0}
+    takeRecords(){return this.pending.splice(0)}
+    _record(entry){if(!this.entryTypes.has(entry.entryType)||this.pending.length>=128)return;this.pending.push({...entry});if(!this.scheduled){this.scheduled=true;queueMicrotask(()=>{this.scheduled=false;const entries=this.takeRecords();if(entries.length)safely(()=>this.callback({getEntries:()=>entries.slice(),getEntriesByType:t=>entries.filter(e=>e.entryType===t),getEntriesByName:n=>entries.filter(e=>e.name===n)},this))})}}
   };
   function fireTimer(){
     let chosen = null, due = Infinity;
@@ -124,7 +151,9 @@
     const t=timers.get(chosen);
     if(t.repeat) t.due=now+t.ms;
     else timers.delete(chosen);
+    runningTimer=chosen;
     t.fn.apply(globalThis,t.animation ? [now] : t.args);
+    runningTimer=null;
   }
   function nextDelay(){
     let next = Infinity;
@@ -193,6 +222,7 @@
   };
   Object.assign(Event,{NONE:0,CAPTURING_PHASE:1,AT_TARGET:2,BUBBLING_PHASE:3});
   globalThis.CustomEvent=class CustomEvent extends Event {constructor(type,opts={}){super(type,opts);this.detail=opts.detail??null}};
+  globalThis.MessageEvent=class MessageEvent extends Event {constructor(type,opts={}){super(type,opts);this.data=opts.data??null;this.origin=String(opts.origin||"");this.lastEventId=String(opts.lastEventId||"");this.source=opts.source??null;this.ports=Array.from(opts.ports||[])}}
   globalThis.MouseEvent=class MouseEvent extends Event {constructor(type,opts={}){super(type,opts);Object.assign(this,{button:opts.button||0,buttons:opts.buttons||0,clientX:opts.clientX||0,clientY:opts.clientY||0,screenX:opts.screenX||0,screenY:opts.screenY||0,ctrlKey:!!opts.ctrlKey,shiftKey:!!opts.shiftKey,altKey:!!opts.altKey,metaKey:!!opts.metaKey})}};
   globalThis.KeyboardEvent=class KeyboardEvent extends Event {constructor(type,opts={}){super(type,opts);Object.assign(this,{key:opts.key||"",code:opts.code||"",keyCode:opts.keyCode||0,which:opts.which||opts.keyCode||0,ctrlKey:!!opts.ctrlKey,shiftKey:!!opts.shiftKey,altKey:!!opts.altKey,metaKey:!!opts.metaKey,repeat:!!opts.repeat})}};
   globalThis.InputEvent=class InputEvent extends Event {constructor(type,opts={}){super(type,opts);this.data=opts.data??null;this.inputType=opts.inputType||"";this.isComposing=!!opts.isComposing}};
@@ -200,6 +230,34 @@
   globalThis.addEventListener = win.addEventListener.bind(win);
   globalThis.removeEventListener = win.removeEventListener.bind(win);
   globalThis.dispatchEvent = win.dispatchEvent.bind(win);
+  function cloneMessage(value){
+    const seen=new Map();let budget=0,bytes=0;
+    const charge=size=>{bytes+=size;if(bytes>2*1024*1024)throw new DOMException("Message too large","DataCloneError")};
+    function clone(v,depth){
+      if(depth>64||++budget>100000)throw new DOMException("Message too large","DataCloneError");
+      if(v===null||["undefined","boolean","number","bigint","string"].includes(typeof v)){if(typeof v==="string")charge(v.length*2);return v}
+      if(typeof v!=="object")throw new DOMException("Unsupported clone value","DataCloneError");
+      if(seen.has(v))return seen.get(v);
+      if(v instanceof ArrayBuffer){charge(v.byteLength);const copy=v.slice(0);seen.set(v,copy);return copy}
+      if(ArrayBuffer.isView(v)){const buffer=clone(v.buffer,depth+1),copy=v instanceof DataView?new DataView(buffer,v.byteOffset,v.byteLength):new v.constructor(buffer,v.byteOffset,v.length);seen.set(v,copy);return copy}
+      if(v instanceof Date)return new Date(v.getTime());if(v instanceof RegExp)return new RegExp(v.source,v.flags);
+      if(v instanceof Map){const copy=new Map();seen.set(v,copy);for(const [k,val] of v)copy.set(clone(k,depth+1),clone(val,depth+1));return copy}
+      if(v instanceof Set){const copy=new Set();seen.set(v,copy);for(const val of v)copy.add(clone(val,depth+1));return copy}
+      if(!Array.isArray(v)&&Object.getPrototypeOf(v)!==Object.prototype&&Object.getPrototypeOf(v)!==null)throw new DOMException("Unsupported clone object","DataCloneError");
+      const copy=Array.isArray(v)?[]:{};seen.set(v,copy);for(const key of Object.keys(v))Object.defineProperty(copy,key,{value:clone(v[key],depth+1),writable:true,enumerable:true,configurable:true});return copy;
+    }return clone(value,0)
+  }
+  globalThis.structuredClone=(value,options={})=>{if(options.transfer?.length)throw new DOMException("Transfer is unavailable","DataCloneError");return cloneMessage(value)};
+  globalThis.MessagePort=class MessagePort extends Events{
+    constructor(){super();this._peer=null;this._queue=[];this._started=false;this._closed=false;this._timer=null;this._handler=null}
+    get onmessage(){return this._handler}set onmessage(fn){this._handler=typeof fn==="function"?fn:null;this.start()}
+    start(){if(this._closed)return;this._started=true;this._schedule()}
+    close(){this._closed=true;this._queue.length=0;if(this._timer!==null)clearTimer(this._timer);this._timer=null;this._peer=null}
+    postMessage(value,transfer=[]){if(transfer?.length)throw new DOMException("Transfer is unavailable","DataCloneError");const peer=this._peer;if(!peer||this._closed||peer._closed)return;if(peer._queue.length>=128)throw new DOMException("Message queue limit","QuotaExceededError");peer._queue.push(cloneMessage(value));peer._schedule()}
+    _schedule(){if(!this._started||this._closed||!this._queue.length||this._timer!==null)return;this._timer=addTimer(()=>{this._timer=null;if(!this._closed)this.dispatchEvent(new MessageEvent("message",{data:this._queue.shift()}));this._schedule()},0,false,[])}
+  };
+  globalThis.MessageChannel=class MessageChannel{constructor(){this.port1=new MessagePort();this.port2=new MessagePort();this.port1._peer=this.port2;this.port2._peer=this.port1}};
+  globalThis.postMessage=(value,targetOrigin="*")=>{const origin=location.origin;if(typeof targetOrigin==="object")targetOrigin=targetOrigin.targetOrigin??"/";if(!["*","/",origin].includes(String(targetOrigin)))return;const data=cloneMessage(value);addTimer(()=>win.dispatchEvent(new MessageEvent("message",{data,origin,source:globalThis})),0,false,[])};
   function styleFor(node){
     let previous=null,parsed=new Map();
     const fields=()=>{
@@ -432,6 +490,13 @@
     hasChildNodes(){return !!this.childNodes?.length}
     get parentElement(){return this.parentNode instanceof Element?this.parentNode:null}
     isSameNode(other){return this===other}
+    compareDocumentPosition(other){
+      if(!(other instanceof Node))throw TypeError("Expected Node");if(this===other)return 0;
+      if(this.contains(other))return 4|16;if(other.contains(this))return 2|8;
+      const a=[],b=[];for(let n=this;n;n=n.parentNode)a.unshift(n);for(let n=other;n;n=n.parentNode)b.unshift(n);
+      if(a[0]!==b[0])return 1|32|4;
+      let i=0;while(a[i]===b[i])i++;const siblings=a[i-1].childNodes;return siblings.indexOf(a[i])<siblings.indexOf(b[i])?4:2;
+    }
     cloneNode(deep=false){
       if(this instanceof Text)return new Text(this.data);
       if(this instanceof Comment)return new Comment(this.data);
@@ -449,16 +514,31 @@
   class NodeList extends Array {item(index){return this[Number(index)]??null}}
   class HTMLCollection extends NodeList {namedItem(name){return this.find(node=>node.id===String(name)||node.name===String(name))??null}}
   globalThis.NodeList=NodeList;globalThis.HTMLCollection=HTMLCollection;
-  class Text extends Node {
+  class CharacterData extends Node {
     constructor(s){super();this._text=String(s);this.parentNode=null}
     get textContent(){return this._text}
     set textContent(value){const old=this._text;this._text=String(value??"");if(old!==this._text)notifyMutation(this,"characterData",{oldValue:old})}
     get data(){return this.textContent} set data(v){this.textContent=v}
     get nodeValue(){return this.textContent} set nodeValue(v){this.textContent=v}
     get length(){return this.textContent.length}
-    get nodeType(){return 3} get nodeName(){return "#text"} get nextSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)+1]||null}
+    get nextSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)+1]||null}
     get previousSibling(){const a=this.parentNode?.childNodes||[];return a[a.indexOf(this)-1]||null}
+    _offset(value){const offset=Number(value)>>>0;if(offset>this.length)throw new DOMException("Invalid text offset","IndexSizeError");return offset}
+    substringData(offset,count){return this.data.slice(this._offset(offset),this._offset(offset)+(Number(count)>>>0))}
+    appendData(value){this.data+=String(value)}
+    insertData(offset,value){this.replaceData(offset,0,value)}
+    deleteData(offset,count){this.replaceData(offset,count,"")}
+    replaceData(offset,count,value){offset=this._offset(offset);this.data=this.data.slice(0,offset)+String(value)+this.data.slice(offset+(Number(count)>>>0))}
+    before(...nodes){if(this.parentNode)for(const n of nodes)this.parentNode.insertBefore(n instanceof Node?n:new Text(String(n)),this)}
+    after(...nodes){const parent=this.parentNode;if(parent){const next=this.nextSibling;for(const n of nodes)parent.insertBefore(n instanceof Node?n:new Text(String(n)),next)}}
+    replaceWith(...nodes){this.before(...nodes);this.remove()}
     remove(){this.parentNode?.removeChild(this)}
+  }
+  class Text extends CharacterData {
+    constructor(s=""){super(s)}
+    get nodeType(){return 3}get nodeName(){return "#text"}
+    splitText(offset){offset=this._offset(offset);const rest=new Text(this.data.slice(offset));this.data=this.data.slice(0,offset);if(this.parentNode)this.parentNode.insertBefore(rest,this.nextSibling);return rest}
+    get wholeText(){let node=this,text=this.data;while(node.previousSibling instanceof Text){node=node.previousSibling;text=node.data+text}node=this;while(node.nextSibling instanceof Text){node=node.nextSibling;text+=node.data}return text}
   }
   class ParentNode extends Node {
     constructor(tag,attrs={}){
@@ -629,13 +709,10 @@
     get ownerDocument(){return null}
   }
   class HTMLDocument extends Document {}
-  class Comment extends Node {
-    constructor(value){super();this.data=String(value);this.parentNode=null}
+  class Comment extends CharacterData {
+    constructor(value=""){super(value)}
     get nodeType(){return 8} get nodeName(){return "#comment"}
-    get nodeValue(){return this.data} set nodeValue(v){this.data=String(v)}
-    get textContent(){return this.data} set textContent(v){this.data=String(v)}
     get outerHTML(){return "<!--"+this.data+"-->"}
-    remove(){this.parentNode?.removeChild(this)}
   }
   const htmlNamespace="http://www.w3.org/1999/xhtml",svgNamespace="http://www.w3.org/2000/svg";
   function upgradeCustom(element){
@@ -706,7 +783,7 @@
     const element=namespace===svgNamespace?new SVGElement(tag,attrs):Constructor?new Constructor(attrs):new HTMLElement(tag,attrs);
     element.namespaceURI=namespace;if(namespace===htmlNamespace&&customDefinitions.has(tag))upgradeCustom(element);return element;
   }
-  Object.assign(globalThis,{Element,HTMLElement,SVGElement,Document,HTMLDocument,DocumentFragment,Text,Comment});
+  Object.assign(globalThis,{Element,HTMLElement,SVGElement,Document,HTMLDocument,DocumentFragment,CharacterData,Text,Comment});
   globalThis.DOMRect=class DOMRect {
     constructor(x=0,y=0,width=0,height=0){Object.assign(this,{x,y,width,height})}
     get top(){return Math.min(this.y,this.y+this.height)}get left(){return Math.min(this.x,this.x+this.width)}
@@ -753,6 +830,36 @@
   doc.createComment=s=>new Comment(s);
   doc.importNode=(node,deep=false)=>node.cloneNode(deep);
   doc.adoptNode=node=>{node.remove();return node};
+  globalThis.NodeFilter={FILTER_ACCEPT:1,FILTER_REJECT:2,FILTER_SKIP:3,SHOW_ALL:0xffffffff,SHOW_ELEMENT:1,SHOW_ATTRIBUTE:2,SHOW_TEXT:4,SHOW_CDATA_SECTION:8,SHOW_PROCESSING_INSTRUCTION:64,SHOW_COMMENT:128,SHOW_DOCUMENT:256,SHOW_DOCUMENT_TYPE:512,SHOW_DOCUMENT_FRAGMENT:1024};
+  function traversable(node,mask,filter){
+    if(!(mask&(1<<(node.nodeType-1))))return NodeFilter.FILTER_SKIP;
+    if(filter)return typeof filter==="function"?filter(node):filter.acceptNode(node);
+    return NodeFilter.FILTER_ACCEPT;
+  }
+  function traversalNext(node,root,skip=false){
+    if(!skip&&node.firstChild)return node.firstChild;
+    while(node!==root){if(node.nextSibling)return node.nextSibling;node=node.parentNode;if(!node)return null}return null;
+  }
+  globalThis.TreeWalker=class TreeWalker{
+    constructor(root,mask=0xffffffff,filter=null){if(!(root instanceof Node))throw TypeError("Expected Node");this.root=root;this.currentNode=root;this.whatToShow=Number(mask)>>>0;this.filter=filter}
+    _accept(node){return traversable(node,this.whatToShow,this.filter)}
+    nextNode(){let n=traversalNext(this.currentNode,this.root);while(n){const action=this._accept(n);if(action===1)return this.currentNode=n;n=traversalNext(n,this.root,action===2)}return null}
+    previousNode(){let n=this.root,previous=null;while(n&&n!==this.currentNode){const action=this._accept(n);if(action===1)previous=n;n=traversalNext(n,this.root,n!==this.root&&action===2)}if(previous)this.currentNode=previous;return previous}
+    parentNode(){for(let n=this.currentNode;n!==this.root;){n=n.parentNode;if(!n)return null;if(this._accept(n)===1)return this.currentNode=n}return null}
+    _child(node,reverse){const children=Array.from(node.childNodes||[]);if(reverse)children.reverse();for(const child of children){const action=this._accept(child);if(action===1)return child;if(action!==2){const found=this._child(child,reverse);if(found)return found}}return null}
+    firstChild(){const n=this._child(this.currentNode,false);if(n)this.currentNode=n;return n}
+    lastChild(){const n=this._child(this.currentNode,true);if(n)this.currentNode=n;return n}
+    _sibling(reverse){const origin=this.currentNode;for(let parent=origin.parentNode,node=origin;parent&&node!==this.root;node=parent,parent=parent.parentNode){for(let n=reverse?node.previousSibling:node.nextSibling;n;n=reverse?n.previousSibling:n.nextSibling){const action=this._accept(n);if(action===1)return this.currentNode=n;if(action!==2){const found=this._child(n,reverse);if(found)return this.currentNode=found}}if(parent===this.root||this._accept(parent)===1)break}return null}
+    nextSibling(){return this._sibling(false)}previousSibling(){return this._sibling(true)}
+  };
+  globalThis.NodeIterator=class NodeIterator{
+    constructor(root,mask=0xffffffff,filter=null){if(!(root instanceof Node))throw TypeError("Expected Node");this.root=root;this.referenceNode=root;this.pointerBeforeReferenceNode=true;this.whatToShow=Number(mask)>>>0;this.filter=filter}
+    nextNode(){let n=this.pointerBeforeReferenceNode?this.referenceNode:traversalNext(this.referenceNode,this.root);while(n){if(traversable(n,this.whatToShow,this.filter)===1){this.referenceNode=n;this.pointerBeforeReferenceNode=false;return n}n=traversalNext(n,this.root)}return null}
+    previousNode(){let n=this.root,previous=null;while(n){if(n===this.referenceNode){if(!this.pointerBeforeReferenceNode&&traversable(n,this.whatToShow,this.filter)===1)previous=n;break}if(traversable(n,this.whatToShow,this.filter)===1)previous=n;n=traversalNext(n,this.root)}if(previous){this.referenceNode=previous;this.pointerBeforeReferenceNode=true}return previous}
+    detach(){}
+  };
+  Document.prototype.createTreeWalker=function(root,mask,filter){return new TreeWalker(root,mask,filter)};
+  Document.prototype.createNodeIterator=function(root,mask,filter){return new NodeIterator(root,mask,filter)};
   doc.getElementById=id=>{id=String(id);for(const node of doc.descendants())if(node.id===id)return node;return null};
   doc.getElementsByName=name=>NodeList.from([...doc.descendants()].filter(x=>x.name===String(name)));
   doc.createEvent=type=>type==="MouseEvent"?new MouseEvent(""):new Event("");
@@ -1024,7 +1131,7 @@
   }
   globalThis.Headers=Headers;
   function enqueueNetwork(url,method,resolve,reject,purpose="fetch",options={}){
-    if(networkTotal>=64||networkPending.size>=8){reject(new TypeError("CatEngine network request limit exceeded"));return 0}
+    if(networkTotal>=256||networkPending.size>=8){reject(new TypeError("CatEngine network request limit exceeded"));return 0}
     let target;
     try{target=new URL(String(url),doc.baseURI).href}catch(error){reject(new TypeError("Invalid request URL"));return 0}
     if(target.length>8192){reject(new TypeError("Request URL is too long"));return 0}
@@ -1064,9 +1171,11 @@
     return utf8Encoder.encode(String(value));
   }
   function toBase64(bytes){
-    let binary="";for(let at=0;at<bytes.length;at+=8192)binary+=String.fromCharCode(...bytes.subarray(at,at+8192));return btoa(binary);
+    return encodeBinary(bytes);
   }
-  function fromBase64(value){return Uint8Array.from(atob(value),c=>c.charCodeAt(0))}
+  function fromBase64(value){
+    return decodeBinary(String(value));
+  }
   globalThis.Blob=class Blob{
     constructor(parts=[],options={}){this._bytes=concatBytes(Array.from(parts,bytesOf));this.type=String(options.type||"").toLowerCase().replace(/[^ -~]/g,"")}
     get size(){return this._bytes.length}
@@ -1096,7 +1205,7 @@
     appendBuffer(input){
       if(this.updating||this._source.readyState!=="open")throw new DOMException("Invalid source buffer state","InvalidStateError");
       const bytes=bytesOf(input);
-      if(bytes.length>512*1024||mediaBytes+bytes.length>12*1024*1024||mediaOps.length>48)throw new DOMException("Media buffer quota","QuotaExceededError");
+      if(bytes.length>2*1024*1024||mediaBytes+bytes.length>48*1024*1024||mediaOps.length+Math.ceil(bytes.length/(256*1024))>64)throw new DOMException("Media buffer quota","QuotaExceededError");
       this.updating=true;mediaBytes+=bytes.length;this.dispatchEvent(new Event("updatestart"));
       for(let i=0;i<bytes.length;i+=256*1024)mediaOps.push({op:"append",source:this._source._id,track:this._track,data:toBase64(bytes.subarray(i,i+256*1024))});
       queueMicrotask(()=>{this.updating=false;this.dispatchEvent(new Event("update"));this.dispatchEvent(new Event("updateend"))});
@@ -1316,16 +1425,17 @@
   return (action,elapsed=now,networkPayload="")=>{
     now=elapsed;
     if(action===0){
-      doc.currentScript=null;doc.readyState="interactive";doc.dispatchEvent(new Event("readystatechange"));doc.dispatchEvent(new Event("DOMContentLoaded",{bubbles:true}));
-      doc.readyState="complete";doc.dispatchEvent(new Event("readystatechange"));win.dispatchEvent(new Event("load"));
+      doc.currentScript=null;doc.readyState="interactive";navigationTiming.domInteractive||=now;navigationTiming.domContentLoadedEventStart=now;doc.dispatchEvent(new Event("readystatechange"));doc.dispatchEvent(new Event("DOMContentLoaded",{bubbles:true}));navigationTiming.domContentLoadedEventEnd=now;
+      doc.readyState="complete";navigationTiming.domComplete=now;navigationTiming.loadEventStart=now;doc.dispatchEvent(new Event("readystatechange"));win.dispatchEvent(new Event("load"));navigationTiming.loadEventEnd=now;navigationTiming.duration=now;for(const observer of performanceObservers)observer._record(navigationTiming);
     }else if(action>0){activeButtons.get(action)?.click()}
     else if(action===-3){safely(fireTimer)}
     else if(action===-4){completeNetwork(networkPayload)}
     else if(action===-2){return nextDelay()}
     else if(action===-5){log("JavaScript:",networkPayload)}
     else if(action===-6){doc.currentScript=parserScripts[Number(networkPayload)]||null}
-    else if(action===-7){doc.currentScript=null;doc.readyState="interactive"}
+    else if(action===-7){doc.currentScript=null;doc.readyState="interactive";navigationTiming.domInteractive=now}
     else if(action===-8){return !!pendingNavigation&&["visit","replace","reload"].includes(pendingNavigation.kind)}
+    else if(action===-9){if(runningTimer!==null)timers.delete(runningTimer);runningTimer=null}
     else {
       activeButtons=new Map();
       const snapshot={root:pack(doc),logs,requests:networkQueue.splice(0,4),media_ops:mediaOps.splice(0,4),cookie_writes:cookieWrites.splice(0,32),storage_writes:storageWrites.splice(0,64),document_url:locationParts.href};

@@ -1,7 +1,43 @@
 use super::*;
-use crate::css::{DisplayMode, FlexDirection, GridTrack, Overflow, Position};
+use crate::css::{DisplayMode, FlexDirection, GridTrack, ObjectFit, Overflow, Position};
 use egui::{self, Color32, RichText, TextureHandle};
 use std::collections::HashMap;
+
+fn replaced_size(style:&Style, intrinsic:egui::Vec2, available:f32)->egui::Vec2{
+    let b=style.box_model;
+    let ratio=style.aspect_ratio.unwrap_or(intrinsic.x.max(1.)/intrinsic.y.max(1.));
+    let height=b.height.filter(|v|v.fraction==0.).map(|v|v.px);
+    let mut width=b.width.map(|v|v.resolve(available)).or(style.width).or_else(||height.map(|h|h*ratio)).unwrap_or(intrinsic.x);
+    if let Some(max)=b.max_width{width=width.min(max.resolve(available))}
+    if let Some(min)=b.min_width{width=width.max(min.resolve(available))}
+    width=width.clamp(1.,available.max(1.));
+    let mut height=height.unwrap_or(width/ratio);
+    if let Some(max)=b.max_height.filter(|v|v.fraction==0.){height=height.min(max.px)}
+    if let Some(min)=b.min_height.filter(|v|v.fraction==0.){height=height.max(min.px)}
+    egui::vec2(width,height.clamp(1.,4096.))
+}
+
+fn fitted_image(frame:egui::Rect,intrinsic:egui::Vec2,fit:ObjectFit,position:[f32;2])->(egui::Rect,egui::Rect){
+    let intrinsic=intrinsic.max(egui::Vec2::splat(1.));
+    let scale=frame.size()/intrinsic;
+    let size=match fit{
+        ObjectFit::Fill=>frame.size(),
+        ObjectFit::Contain=>intrinsic*scale.min_elem(),
+        ObjectFit::Cover=>intrinsic*scale.max_elem(),
+        ObjectFit::None=>intrinsic,
+        ObjectFit::ScaleDown=>intrinsic*scale.min_elem().min(1.),
+    };
+    let origin=frame.min+(frame.size()-size)*egui::vec2(position[0],position[1]);
+    let object=egui::Rect::from_min_size(origin,size);
+    let visible=object.intersect(frame);
+    let uv=egui::Rect::from_min_max(egui::pos2((visible.min.x-origin.x)/size.x,(visible.min.y-origin.y)/size.y),egui::pos2((visible.max.x-origin.x)/size.x,(visible.max.y-origin.y)/size.y));
+    (visible,uv)
+}
+
+fn paint_replaced_image(ui:&egui::Ui,texture:&TextureHandle,frame:egui::Rect,style:&Style,default_fit:ObjectFit){
+    let (visible,uv)=fitted_image(frame,texture.resolution_vec2(),style.object_fit.unwrap_or(default_fit),style.object_position.unwrap_or([0.5,0.5]));
+    if visible.is_positive(){egui::Image::new((texture.id(),visible.size())).uv(uv).corner_radius(style.radius).paint_at(ui,visible);}
+}
 
 fn intrinsic_width(ui:&egui::Ui,block:&Block,available:f32,depth:usize)->f32{
     if depth>24{return 0.}
@@ -569,18 +605,14 @@ impl View<'_> {
                     }
                     Kind::Image { src, alt } => {
                         if let Some(tex) = self.textures.get(src) {
-                            let orig = tex.resolution_vec2();
                             let available=ui.available_width();
-                            let b=s.box_model;
-                            let mut width=b.width.map(|v|v.resolve(available)).or(s.width).unwrap_or(orig.x);
-                            if let Some(max)=b.max_width{width=width.min(max.resolve(available))}
-                            if let Some(min)=b.min_width{width=width.max(min.resolve(available))}
-                            let width=width.min(available).max(1.);
-                            let mut size = orig * (width / orig.x.max(1.));
-                            if let Some(height)=s.box_model.height.filter(|v|v.fraction==0.){size.y=height.px.max(1.);}
+                            let size=replaced_size(s,tex.resolution_vec2(),available);
                             let align=match s.align{1=>egui::Align::Center,2=>egui::Align::Max,_=>egui::Align::Min};
                             let response=ui.allocate_ui_with_layout(egui::vec2(available,size.y),egui::Layout::top_down(align),|ui|{
-                                ui.add(egui::Image::new((tex.id(),size)).sense(egui::Sense::click())).on_hover_text(&*alt)
+                                let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click());
+                                if let Some(bg)=s.bg{ui.painter().rect_filled(rect,s.radius,bg);}
+                                paint_replaced_image(ui,tex,rect,s,ObjectFit::Fill);
+                                response.on_hover_text(&*alt)
                             }).inner;
                             if response.clicked() {
                                 self.clicked = Some(s.link.as_deref().unwrap_or(src).to_string())
@@ -598,12 +630,12 @@ impl View<'_> {
                     }
                     Kind::Media{source,poster,video}=>{
                         let available=ui.available_width();
-                        let width=s.box_model.width.map(|v|v.resolve(available)).or(s.width).unwrap_or(if *video{640.}else{320.}).clamp(1.,available.max(1.));
-                        let height=s.box_model.height.map(|v|v.resolve(width)).unwrap_or(if *video{width*9./16.}else{48.}).clamp(20.,900.);
+                        let size=replaced_size(s,if *video{egui::vec2(640.,360.)}else{egui::vec2(320.,48.)},available);
+                        let (width,height)=(size.x,size.y.clamp(20.,1000.));
                         let (rect,response)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::click());
-                        ui.painter().rect_filled(rect,4.,Color32::from_rgb(30,32,36));
+                        ui.painter().rect_filled(rect,s.radius.max(4.),Color32::from_rgb(30,32,36));
                         if let Some(texture)=poster.as_ref().and_then(|url|self.textures.get(url)){
-                            ui.painter().image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                            paint_replaced_image(ui,texture,rect,s,ObjectFit::Contain);
                         }
                         let text=if source.is_some(){if *video{"▶ Play video"}else{"▶ Play audio"}}else{"Streaming media requires additional Web APIs"};
                         ui.painter().rect_filled(egui::Rect::from_center_size(rect.center(),egui::vec2((text.len() as f32*7.+20.).min(width),30.)),4.,Color32::from_black_alpha(190));
@@ -612,18 +644,15 @@ impl View<'_> {
                     }
                     Kind::Svg(svg) => {
                         let available=ui.available_width();
-                        let mut width=s.box_model.width.map(|v|v.resolve(available)).or(s.width).unwrap_or(svg.width);
-                        if let Some(max)=s.box_model.max_width{width=width.min(max.resolve(available));}
-                        if let Some(min)=s.box_model.min_width{width=width.max(min.resolve(available));}
-                        width=width.min(available).max(1.);
-                        let height=s.box_model.height.filter(|v|v.fraction==0.).map(|v|v.px).unwrap_or(width*(svg.height/svg.width.max(1.))).max(1.);
+                        let size=replaced_size(s,egui::vec2(svg.width,svg.height),available);
+                        let (width,height)=(size.x,size.y);
                         ui.add_space(s.box_model.margin[0].map(|v|v.resolve(available)).unwrap_or(s.margin));
                         let alignment=if s.box_model.auto_margin[1]&&s.box_model.auto_margin[3]||s.align==1{egui::Align::Center}else if s.box_model.auto_margin[3]||s.align==2{egui::Align::Max}else{egui::Align::Min};
                         let rect=ui.allocate_ui_with_layout(egui::vec2(available,height),egui::Layout::top_down(alignment),|ui|ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover()).0).inner;
                         ui.add_space(s.box_model.margin[2].map(|v|v.resolve(available)).unwrap_or(s.margin));
                         if let Some(raster)=&svg.raster{
                             let texture=svg.texture.get_or_insert_with(||ui.ctx().load_texture("inline-svg",egui::ImageData::Color(raster.clone()),egui::TextureOptions::LINEAR));
-                            ui.painter().image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                            paint_replaced_image(ui,texture,rect,s,ObjectFit::Contain);
                             return;
                         }
                         let [vx,vy,vw,vh]=svg.view_box;
@@ -912,6 +941,17 @@ impl View<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_fit_crops_thumbnails_and_preserves_aspect_ratio(){
+        let frame=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(100.,100.));
+        let (visible,uv)=fitted_image(frame,egui::vec2(200.,100.),ObjectFit::Cover,[0.5,0.5]);
+        assert_eq!(visible,frame);assert_eq!(uv.min,egui::pos2(0.25,0.));assert_eq!(uv.max,egui::pos2(0.75,1.));
+        let (visible,uv)=fitted_image(frame,egui::vec2(200.,100.),ObjectFit::Contain,[0.5,0.5]);
+        assert_eq!(visible.min,egui::pos2(0.,25.));assert_eq!(visible.max,egui::pos2(100.,75.));assert_eq!(uv,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)));
+        let style=Style{width:Some(320.),aspect_ratio:Some(16./9.),..Default::default()};
+        assert_eq!(replaced_size(&style,egui::vec2(640.,480.),640.),egui::vec2(320.,180.));
+    }
     use crate::css::Length;
 
     fn item(basis:f32,grow:f32,shrink:f32)->Block{

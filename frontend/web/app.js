@@ -110,7 +110,7 @@ Object.assign(translations.ru,{
  'Meow Browser has been updated':'Браузер обновлён',
  'The update failed. The previous version was restored.':'Не удалось обновить браузер. Предыдущая версия восстановлена.'
 })
-const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:true,pet:false,furryColor:'white',petSize:'medium',petPosition:{x:.72,y:.54}}
+const defaults={theme:'Обычная',engine:'Google',lang:'en',renderer:'webview',videoCompatibility:true,cat:'orange',motion:true,tabMotion:true,links:false,keep:true,suggest:true,home:false,restore:true,pet:false,furryColor:'white',petSize:'medium',petPosition:{x:.72,y:.54}}
 const cats={orange:'meow.png',black:'meow2.png'}
 const furryColors={white:'furry.png',blue:'furry-blue.png',green:'furry-green.png',red:'furry-red.png',yellow:'furry-yellow.png'}
 const petSizes={small:.75,medium:1,large:1.4},petSizeNames={small:'Маленький',medium:'Обычный',large:'Большой'}
@@ -169,14 +169,19 @@ function applyLocale(){
 function enginePage(u){return !!host(u)}
 function catEnginePage(u){return !!host(u)||['meow://engine','meow://js'].includes(u.split('#')[0])}
 function host(u){try{return /^https?:/.test(u)?new URL(u).hostname.replace(/^www\./,''):''}catch{return ''}}
+Object.assign(translations.en,{'Совместимость YouTube':'YouTube compatibility','Использовать WebView для YouTube, видео, входа в аккаунт и действий на сайте':'Use WebView for YouTube, playback, account sign-in and site actions','YouTube работает в режиме совместимости WebView':'YouTube is using WebView compatibility mode'})
+function compatibilitySite(u){const h=host(u);return h==='youtube.com'||h.endsWith('.youtube.com')||h==='youtu.be'||h==='youtube-nocookie.com'||h.endsWith('.youtube-nocookie.com')||h==='accounts.google.com'}
+function rendererFor(u){return prefs.renderer==='catengine'&&prefs.videoCompatibility&&compatibilitySite(u)?'webview':prefs.renderer}
 function displayAddress(u){return u===home?'':u}
 function updatePageIndicator(u){
- const local=u.startsWith('meow://'),showLabel=local&&u!==home,indicator=$('info')
+ const local=u.startsWith('meow://'),showLabel=local&&u!==home,compat=!local&&!!t?.compatibilityMode,indicator=$('info')
  indicator.innerHTML=local?'<img src="'+catSrc()+'" alt="">':icon('globe')
  if(showLabel)el(indicator,'span','','Meow')
+ if(compat)el(indicator,'span','','WebView')
  indicator.classList.toggle('local',local)
  indicator.classList.toggle('internal-page',showLabel)
- indicator.title=tr(local?'Локальная страница Meow':'О странице')
+ indicator.classList.toggle('compat-page',compat)
+ indicator.title=tr(compat?'YouTube работает в режиме совместимости WebView':local?'Локальная страница Meow':'О странице')
  indicator.setAttribute('aria-label',indicator.title)
 }
 function parse(v,search=true){
@@ -469,8 +474,9 @@ function star(){let on=marks.some(x=>x.url===current());$('fav').classList.toggl
 function draw(){
  closeEngineMedia();
  hide();apply();renderTabs();persist();let u=current(),r=route(u)
+ const renderer=rendererFor(u);t.compatibilityMode=!!host(u)&&prefs.renderer==='catengine'&&renderer==='webview';t.renderMode=renderer
  a.value=displayAddress(u);updatePageIndicator(u);q.value=t.draft;star();$('back').disabled=!t.pos;$('forward').disabled=t.pos===t.entries.length-1
- document.title=title(u)+' · Meow';const useCat=!!desktop&&prefs.renderer==='catengine'&&catEnginePage(u)
+ document.title=title(u)+' · Meow';const useCat=!!desktop&&renderer==='catengine'&&catEnginePage(u)
  page.classList.toggle('guide-page',r==='guide')
  const oldShell=page.querySelector(':scope > .shell'),reuseSettings=oldShell&&r.startsWith('settings')&&routes[r]&&oldShell.dataset.settingsRoute!==r&&oldShell.dataset.locale===prefs.lang
  $('start').hidden=u!==home||useCat;page.hidden=u===home&&!useCat;if(!reuseSettings)page.replaceChildren();page.scrollTop=0
@@ -479,7 +485,7 @@ function draw(){
    currentEpoch++;
    const historyMode=t.engineHistory||''
    t.engineHistory=''
-   desktop.show(tabId(t),useCat?u:host(u)?u:'',tabs.map(tabId),currentEpoch,prefs.renderer,historyMode,darkTheme()? 'dark':'light')
+   desktop.show(tabId(t),useCat?u:host(u)?u:'',tabs.map(tabId),currentEpoch,renderer,historyMode,darkTheme()? 'dark':'light')
    requestAnimationFrame(measureNativeView)
    if(useCat){showCatEnginePage(u);return}
    if(host(u))return
@@ -513,7 +519,7 @@ function aboutPage(){
  mark.src=catSrc();mark.alt='Meow'
  const name=el(identity,'div')
  el(name,'h1','','Meow Browser')
- el(name,'p','about-build','v'+(desktop?.version||'0.16.0')+' · build '+(desktop?.build||16))
+ el(name,'p','about-build','v'+(desktop?.version||'0.16.1')+' · build '+(desktop?.build||16))
  if(desktop){
   const card=el(shell,'div','about-update-card'),detail=el(card,'div','about-update-detail')
   el(detail,'h2','','Обновления')
@@ -526,11 +532,11 @@ function aboutPage(){
  button(links,'Руководство по стилю','about',()=>visit('meow://guide'),'soft about-guide')
 }
 const newsRequests=new Set(),newsResults=new Map()
-function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.16.0')+'.'+lang}
+function newsKey(lang){return 'releaseNews.'+(desktop?.version||'0.16.1')+'.'+lang}
 function appendReleaseHighlights(target,html){
  const template=document.createElement('template');template.innerHTML=html
  const source=template.content.querySelector('main')
- if(!source||source.dataset.version!==(desktop?.version||'0.16.0'))return false
+ if(!source||source.dataset.version!==(desktop?.version||'0.16.1'))return false
  const allowed=new Set(['SECTION','ARTICLE','H2','H3','H4','P','UL','OL','LI','STRONG','EM','CODE','PRE','BR'])
  let count=0
  function append(parent,node,depth){
@@ -545,7 +551,7 @@ function appendReleaseHighlights(target,html){
 }
 function updatePage(){
  const shell=el(page,'div','news-page'),hero=el(shell,'div','news-hero'),copy=el(hero,'div')
- el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.16.0'))
+ el(copy,'span','news-version',tr('Браузер обновлён')+' · v'+(desktop?.version||'0.16.1'))
  el(copy,'h1','','Meow стал ещё лучше');el(copy,'p','','Вы используете последнюю установленную версию.')
  button(copy,'Начать работу','home',()=>visit(home),'primary')
  const mark=el(hero,'img','news-logo');mark.src=catSrc();mark.alt='Meow'
@@ -764,6 +770,7 @@ function settings(r,existing=null){
  ['settings/appearance','home','Кнопка «Домой»','Показывать на панели навигации'],
  ['settings/search','engine','Поисковая система','Для обеих строк ввода',Object.keys(engines)],
  ['settings/engine','renderer','Движок страниц','Выберите, чем отображать сайты и страницы движка',['webview','catengine']],
+ ['settings/engine','videoCompatibility','Совместимость YouTube','Использовать WebView для YouTube, видео, входа в аккаунт и действий на сайте'],
  ['settings/search','suggest','Подсказки','Использовать историю, закладки и варианты запроса'],
  ['settings/privacy','keep','Сохранять историю','До 250 последних переходов на этом устройстве'],
  ['settings/privacy','clear','Очистить историю','Закладки и открытые вкладки сохранятся'],
@@ -805,6 +812,7 @@ function settings(r,existing=null){
    if(value==='catengine')notify('Экспериментальный движок может отображать сайты неполно')
    return
   }
+  if(k==='videoCompatibility'){draw();return}
   apply();if(!values)control.setAttribute('aria-checked',value)
  }
  }
@@ -935,7 +943,7 @@ $('back').onclick=()=>{if(t.pos>0){t.pos--;draw()}};$('forward').onclick=()=>{if
 $('reload').onclick=()=>{if(desktop&&(enginePage(current())||prefs.renderer==='catengine'&&catEnginePage(current())))desktop.reload();else if(host(current()))openExternal(current());else draw()}
 $('fav').onclick=()=>{let url=current(),i=marks.findIndex(m=>m.url===url);if(i<0)marks.unshift({name:title(url),url});else marks.splice(i,1);save('marks',marks);star();notify(i<0?'Закладка добавлена':'Закладка удалена');if(url==='meow://bookmarks')draw()}
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(current());notify('Адрес скопирован')}catch{a.focus();a.select();notify('Нажмите Ctrl+C')}}
-$('info').onclick=()=>notify(host(current())?tr('Внешняя страница ·')+' '+host(current()):tr('Локальная страница Meow'))
+$('info').onclick=()=>notify(t?.compatibilityMode?tr('YouTube работает в режиме совместимости WebView'):host(current())?tr('Внешняя страница ·')+' '+host(current()):tr('Локальная страница Meow'))
 $('tablist').onclick=()=>popup($('tablist'),tabs.map(x=>[title(x.entries[x.pos]),x===t?'check':'panel',()=>switchTab(x)]).concat([[],['Вернуть закрытую','reload',closed.length?reopen:null]]))
 document.onpointerdown=e=>{if(!e.target.closest('#downloads-wrap'))closeDownloadsPop();if(!pageContextMenu.hidden&&!pageContextMenu.contains(e.target))hidePageContext();if(!menu.hidden&&menu.anchor?.contains(e.target))return;if(!e.target.closest('#menu,#matches,#box,#addr')&&!menu.anchor?.contains(e.target))hide();if((e.target===q||e.target===a)&&!menu.hidden)hide()}
 $('tabs').addEventListener('wheel',e=>{
@@ -1090,7 +1098,7 @@ function handleEngineMessage(msg){
   return
  }
  if(msg.type==='frame'){
-  const visible=surface&&msg.epoch===currentEpoch&&msg.id===tabId(t)&&prefs.renderer==='catengine'&&catEnginePage(current())
+  const visible=surface&&msg.epoch===currentEpoch&&msg.id===tabId(t)&&t.renderMode==='catengine'&&catEnginePage(current())
   if(!surface||!surface.gl)return
   try{surface.frame(msg,visible)}catch(error){
    if(visible){page.replaceChildren();const box=el(page,'div','message');el(box,'h1','','CatEngine');el(box,'p','',String(error))}
@@ -1278,7 +1286,11 @@ if(desktop){
 }
 const startUrl=preview?home:window.meowStartUrl||home
 const session=!preview&&prefs.restore&&read('session',null)
-if(session?.tabs?.length){tabs.push(...session.tabs);t=tabs[session.index]||tabs[0];draw()}else create(startUrl)
+if(!preview){try{localStorage.removeItem('meow.miwModel')}catch{}}
+if(session?.tabs?.length){
+ for(const tab of session.tabs)tab.entries=tab.entries.map(url=>/^meow:\/\/(?:miw|settings\/miw)(?:[/?#]|$)/i.test(url)?home:url)
+ tabs.push(...session.tabs);t=tabs[session.index]||tabs[0];draw()
+}else create(startUrl)
 if(desktop){
  if(desktop.updateComplete&&read('seenUpdateVersion','')!==desktop.version){
   create('meow://update',{...fresh('meow://update'),releaseNotice:true});save('seenUpdateVersion',desktop.version)

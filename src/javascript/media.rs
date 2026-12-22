@@ -32,7 +32,7 @@ impl MediaStore{
             MediaOp::Append{source,track,data}=>{
                 if data.len()>350_000{return Err("Media chunk too large".into())}
                 let size=STANDARD.decode(&data).map_err(|_|"Invalid media data")?.len();
-                if self.bytes.saturating_add(size)>12*1024*1024{return Err("Media buffer limit".into())}
+                if self.bytes.saturating_add(size)>48*1024*1024{return Err("Media buffer limit".into())}
                 let asset=self.assets.get_mut(&source).ok_or("Unknown media source")?;
                 if asset.ended{return Err("Media source ended".into())}
                 let track=asset.tracks.get_mut(&track).ok_or("Unknown media track")?;

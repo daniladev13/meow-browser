@@ -25,7 +25,10 @@ worker's `matchMedia`.
 
 On Windows Wry uses Microsoft Edge WebView2 (Chromium); on Linux it uses
 WebKitGTK; on macOS it uses WKWebView. This is the default website renderer.
-The renderer selected for a navigation is authoritative. When CatEngine is
+The renderer selected for a navigation is authoritative. The YouTube
+compatibility setting explicitly routes YouTube and its Google sign-in pages
+to WebView even when CatEngine is selected. The address bar identifies that
+renderer, and the setting can be disabled. When CatEngine is
 selected, the shell sends the navigation to the separate `MeowEngine` process;
 that process loads the document, fetches bounded resources, builds the DOM and
 CSS/layout tree, and paints the result. Its JavaScript runs in the isolated

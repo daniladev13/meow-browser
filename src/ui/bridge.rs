@@ -79,8 +79,12 @@ fn send_frame(ctx: &Context, mut output: egui::FullOutput, id: u64, epoch: u64, 
     }
     let free: Vec<_> = output.textures_delta.free.iter().copied().map(id_json).collect();
     output.textures_delta.clear();
-    emit(json!({"type":"frame","id":id,"epoch":epoch,"size":size,"url":tab.address,"title":tab.page.title,
-        "set":set,"free":free,"meshes":meshes,"loading":tab.loading,"error":tab.error,"scroll_y":tab.offsets.get(tab.pos).copied().flatten().unwrap_or(0.)}))
+    let mut message=json!({"type":"frame","id":id,"epoch":epoch,"size":size,"url":tab.address,"title":tab.page.title,
+        "set":set,"free":free,"meshes":meshes,"loading":tab.loading,"error":tab.error,"scroll_y":tab.offsets.get(tab.pos).copied().flatten().unwrap_or(0.)});
+    if std::env::var_os("MEOW_DEBUG").is_some(){
+        message["script_diagnostics"]=json!({"error":tab.js_error,"logs":tab.logs.iter().take(24).map(|line|line.chars().take(400).collect::<String>()).collect::<Vec<_>>(),"scripts_blocked":tab.page.scripts_blocked});
+    }
+    emit(message)
 }
 fn key(name: &str) -> Option<Key> {
     Some(match name {
@@ -107,14 +111,20 @@ struct PlayingStream{
     ended:bool,
 }
 fn send_stream(playing:&mut PlayingStream,asset:&crate::javascript::media::Asset)->io::Result<()>{
-    for (&track,buffer) in &asset.tracks{
-        let sent=playing.sent.entry(track).or_insert(0);
-        for chunk in buffer.chunks.iter().skip(*sent){
-            emit(json!({"type":"media_stream_chunk","id":playing.tab,"epoch":playing.epoch,"source":playing.source,"track":track,"mime":buffer.mime,"data":chunk.as_ref()}))?;
-            *sent+=1;
+    let mut remaining=4;
+    // Interleave audio and video and pace IPC so the native player stays responsive.
+    while remaining>0 {
+        let before=remaining;
+        for (&track,buffer) in &asset.tracks{
+            let sent=playing.sent.entry(track).or_insert(0);
+            if let Some(chunk)=buffer.chunks.get(*sent){
+                emit(json!({"type":"media_stream_chunk","id":playing.tab,"epoch":playing.epoch,"source":playing.source,"track":track,"mime":buffer.mime,"data":chunk.as_ref()}))?;
+                *sent+=1;remaining-=1;if remaining==0{break}
+            }
         }
+        if remaining==before{break}
     }
-    if asset.ended&&!playing.ended{
+    if asset.ended&&!playing.ended&&asset.tracks.iter().all(|(track,buffer)|playing.sent.get(track).copied().unwrap_or(0)>=buffer.chunks.len()){
         emit(json!({"type":"media_stream_end","id":playing.tab,"epoch":playing.epoch,"source":playing.source}))?;
         playing.ended=true;
     }
@@ -252,6 +262,8 @@ fn run_loop() -> io::Result<()> {
             }
         }
         let Some(id)=active else {continue};
+        if let Some(stream)=&mut playing&&stream.tab==id&&stream.epoch==epoch
+            &&let Some(asset)=app.tabs[app.active].page.media_assets.assets.get(&stream.source){send_stream(stream,asset)?;}
         if (!dirty && follow_up==0) || last.elapsed()<Duration::from_millis(25) {continue}
         dirty=false;follow_up=follow_up.saturating_sub(1);
         last=Instant::now();
@@ -330,8 +342,6 @@ fn run_loop() -> io::Result<()> {
                 emit(json!({"type":"media","id":id,"epoch":epoch,"url":url,"video":video}))?;
             }
         }
-        if let Some(stream)=&mut playing&&stream.tab==id&&stream.epoch==epoch
-            &&let Some(asset)=tab.page.media_assets.assets.get(&stream.source){send_stream(stream,asset)?;}
         if let Some(url)=link.filter(|u|url_ok(u)){emit(json!({"type":"navigate","id":id,"epoch":epoch,"url":url,"newTab":modifiers.command}))?;}
         if reload {let u=tab.address.clone();app.navigate(u,Navigation::Reload,&ctx);dirty=true;follow_up=2;}
     }

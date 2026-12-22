@@ -559,6 +559,12 @@ impl Builder {
         }
         if tag=="svg" {
             self.flush();
+            let font=st.size.unwrap_or(16.);let root=st.root_size.unwrap_or(16.);
+            if st.box_model.width.is_none(){st.box_model.width=el.attr("width").and_then(|v|crate::css::geometry::length(v,font,root,self.page.viewport));}
+            if st.box_model.height.is_none(){st.box_model.height=el.attr("height").and_then(|v|crate::css::geometry::length(v,font,root,self.page.viewport));}
+            if let Some(height)=st.box_model.height.filter(|v|v.fraction!=0.)&&let Some(container)=parent.box_model.height.filter(|v|v.fraction==0.){
+                st.box_model.height=Some(crate::css::Length{px:height.resolve(container.px),fraction:0.});
+            }
             let color=st.fg.unwrap_or(egui::Color32::BLACK);
             let mut svg=parse_svg(el,color);
             if self.svg_pixels<2_000_000{if let Some(markup)=svg_markup(el,color){

@@ -213,6 +213,7 @@ nav > button, .mini { width: 32px; height: 32px; }
 }
 #omni > #info.internal-page img { width: 14px; height: 17px; }
 #omni > #info.internal-page:hover { background: var(--selection); }
+#omni > #info.compat-page { display:flex;align-items:center;gap:5px;width:auto;padding:0 7px;border-radius:999px;background:var(--blue);color:var(--link);font-size:11px;font-weight:600;white-space:nowrap; }
 #fav.marked svg { fill: var(--yellow-solid); stroke: var(--yellow-ink); }
 #copy { opacity: .65; }
 #copy:hover, #copy:focus-visible { opacity: 1; }

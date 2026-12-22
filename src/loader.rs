@@ -14,6 +14,8 @@ use std::{
     time::Instant,
 };
 const FETCH_WORKERS: usize = 6;
+const JS_RESOURCE_LIMIT: usize = 8 * 1024 * 1024;
+const JS_DOCUMENT_LIMIT: usize = 14 * 1024 * 1024;
 fn parallel<T: Send, R: Send>(items: Vec<T>, workers: usize, work: impl Fn(T) -> R + Sync) -> Vec<R> {
     let total = items.len();
     if total <= 1 || workers <= 1 {
@@ -197,7 +199,7 @@ impl Job {
         };
         let mut skipped = 0;
         let mut source = (crate::javascript::enabled(&res.url)
-            && html.len() <= 2 * 1024 * 1024
+            && html.len() <= 4 * 1024 * 1024
             && res.mime.starts_with("text/html")
             && html.to_ascii_lowercase().contains("<script"))
         .then(|| crate::javascript::Source {
@@ -266,13 +268,13 @@ impl Job {
             let mut script_bytes = 0usize;
             // Скрипты скачиваются пачками параллельно; лимиты байт и времени проверяются между пачками.
             'scripts: for batch in script_urls.chunks(FETCH_WORKERS) {
-                if self.stopped() || start.elapsed().as_secs() > 20 || script_bytes >= 6 * 1024 * 1024 { break; }
+                if self.stopped() || start.elapsed().as_secs() > 25 || script_bytes >= JS_DOCUMENT_LIMIT { break; }
                 let urls: Vec<String> = batch.iter().map(|(url, _)| url.clone()).collect();
                 let fetched = parallel(urls, FETCH_WORKERS, |url| {
-                    net::fetch_resource(&url, &res.url, 3 * 1024 * 1024, self.refresh)
+                    net::fetch_resource(&url, &res.url, JS_RESOURCE_LIMIT as u64, self.refresh)
                 });
                 for ((url, element), result) in batch.iter().zip(fetched) {
-                    if script_bytes >= 6 * 1024 * 1024 { break 'scripts; }
+                    if script_bytes >= JS_DOCUMENT_LIMIT { break 'scripts; }
                     let Ok(resource) = result else { continue };
                     // Re-check CSP against the final redirect target before any code can run.
                     if !crate::javascript::external_script_allowed(&html, &res.csp, &res.url, &resource.url, element) {
@@ -291,7 +293,7 @@ impl Job {
                         && crate::javascript::integrity_matches(element.attr("integrity"),&resource.bytes)
                         && (element.attr("integrity").is_none()||url::Url::parse(&res.url).ok().zip(url::Url::parse(&resource.url).ok()).is_some_and(|(a,b)|a.origin()==b.origin())) {
                         let code = resource.text();
-                        if script_bytes + code.len() <= 6 * 1024 * 1024 {
+                        if script_bytes + code.len() <= JS_DOCUMENT_LIMIT {
                             script_bytes += code.len();
                             js.scripts.insert(url.clone(), code);
                             hits += usize::from(resource.cached);
@@ -302,7 +304,7 @@ impl Job {
                 }
             }
             let policies=crate::javascript::policies_for(&document,&res.csp);
-            js.modules=crate::javascript::modules::load_graph(&document,&res.url,&resource_base,&policies,(6*1024*1024usize).saturating_sub(script_bytes),||self.stopped()||start.elapsed().as_secs()>30);
+            js.modules=crate::javascript::modules::load_graph(&document,&res.url,&resource_base,&policies,JS_DOCUMENT_LIMIT.saturating_sub(script_bytes),||self.stopped()||start.elapsed().as_secs()>30);
             if (has_inline && !inline_allowed) || (has_external_script && js.scripts.is_empty()) {
                 page.scripts_blocked = true;
             }

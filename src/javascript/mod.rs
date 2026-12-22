@@ -21,10 +21,21 @@ use std::{
 };
 pub const LAB: &str = "meow://js";
 pub const SAMPLE: &str = include_str!("../../fixtures/js.html");
-const REMOTE_INITIAL_SCRIPT_BUDGET_MS: usize = 6000;
+const REMOTE_INITIAL_SCRIPT_BUDGET_MS: usize = 10000;
 const REMOTE_INITIAL_SNAPSHOT_BUDGET_MS: usize = 3000;
 pub(super) const MAX_DOM_ELEMENTS: usize = 30_000;
-pub(super) const MAX_DOM_SNAPSHOT: usize = 4 * 1024 * 1024;
+pub(super) const MAX_DOM_SNAPSHOT: usize = 6 * 1024 * 1024;
+fn encode_binary(bytes:rquickjs::TypedArray<'_,u8>)->rquickjs::Result<String>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let bytes=bytes.as_bytes().filter(|bytes|bytes.len()<=6*1024*1024).ok_or_else(||rquickjs::Error::new_from_js("Uint8Array","bounded binary body"))?;
+    Ok(STANDARD.encode(bytes))
+}
+fn decode_binary<'js>(ctx:rquickjs::Ctx<'js>,value:String)->rquickjs::Result<rquickjs::TypedArray<'js,u8>>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    if value.len()>8*1024*1024{return Err(rquickjs::Error::new_from_js("Base64","bounded binary body"));}
+    let bytes=STANDARD.decode(value).map_err(|_|rquickjs::Error::new_from_js("Base64","binary body"))?;
+    rquickjs::TypedArray::new(ctx,bytes)
+}
 const JS_TIMEOUT_MESSAGE: &str = "JS остановлен по лимиту времени";
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug, Clone, Default)]
@@ -334,7 +345,7 @@ fn fetch_requests(
         let mut reply=NetworkReply{id:request.id,..Default::default()};
         let result=(||->Result<(),String>{
             if request.id==0||request.url.len()>8192||!matches!(request.purpose.as_str(),""|"fetch"|"script"){return Err("Invalid network request".into())}
-            if *total_requests>=64{return Err("Document request limit exceeded".into())}
+            if *total_requests>=256{return Err("Document request limit exceeded".into())}
             let target=crate::net::resolve_resource(document_url,&request.url).ok_or("Invalid request URL")?;
             let resource=url::Url::parse(&target).map_err(|_|"Invalid request URL")?;
             let script=request.purpose=="script";
@@ -343,9 +354,9 @@ fn fetch_requests(
                 if script{csp_allows_external(policy,&element,&document,resource)}else{csp_allows_connect(policy,&document,resource)}
             });
             if !allowed(&resource){return Err("Blocked by Content Security Policy".into())}
-            let limit=(16*1024*1024usize).saturating_sub(*total_bytes)
-                .min((1024*1024usize).saturating_sub(batch_bytes))
-                .min(if script{512*1024}else{256*1024});
+            let limit=(128*1024*1024usize).saturating_sub(*total_bytes)
+                .min((4*1024*1024usize).saturating_sub(batch_bytes))
+                .min(if script{4*1024*1024}else{2*1024*1024});
             if limit==0{return Err("Document network byte limit exceeded".into())}
             *total_requests+=1;
             if script{
@@ -827,7 +838,7 @@ fn run_with_modules(
     scripts.sort_by_key(|(_, deferred, _,_)| *deferred);
     let json = serde_json::to_string(&dom).map_err(|e| e.to_string())?;
     let rt = Runtime::new().map_err(|e| e.to_string())?;
-    rt.set_memory_limit(80 * 1024 * 1024);
+    rt.set_memory_limit(128 * 1024 * 1024);
     module_graph.install(&rt);
     rt.set_max_stack_size(512 * 1024);
     let clock = Instant::now();
@@ -858,8 +869,11 @@ fn run_with_modules(
             let value = ctx.catch();
             value
                 .as_exception()
-                .and_then(|e| e.message())
-                .map(|s| s.chars().take(200).collect())
+                .and_then(|e| e.message().map(|message| {
+                    let first=remote(base_url).then(||e.stack()).flatten().and_then(|stack|stack.lines().find(|line|line.contains("at ")).map(str::to_owned));
+                    if let Some(first)=first{format!("{message} ({})",first.trim())}else{message}
+                }))
+                .map(|s| s.chars().take(240).collect())
                 .unwrap_or_else(|| e.to_string())
         };
         let init: Function = ctx.eval(include_str!("dom.js")).map_err(&error)?;
@@ -899,7 +913,9 @@ fn run_with_modules(
         let css_query=Function::new(ctx.clone(),|tree:String,selector:String|{
             crate::css::web_query(&tree,&selector).and_then(|values|serde_json::to_string(&values).ok())
         }).map_err(&error)?;
-        let mut args = rquickjs::function::Args::new(ctx.clone(),15);
+        let encode_binary=Function::new(ctx.clone(),encode_binary).map_err(&error)?;
+        let decode_binary=Function::new(ctx.clone(),decode_binary).map_err(&error)?;
+        let mut args = rquickjs::function::Args::new(ctx.clone(),17);
         args.push_arg(json).map_err(&error)?;
         args.push_arg(base_url).map_err(&error)?;
         args.push_arg(style_json).map_err(&error)?;
@@ -915,6 +931,8 @@ fn run_with_modules(
         args.push_arg(css_rules).map_err(&error)?;
         args.push_arg(css_query).map_err(&error)?;
         args.push_arg(initial_storage).map_err(&error)?;
+        args.push_arg(encode_binary).map_err(&error)?;
+        args.push_arg(decode_binary).map_err(&error)?;
         let dispatch: Function = init
             .call_arg(args)
             .map_err(|e| {
@@ -973,20 +991,27 @@ fn run_with_modules(
         let mut action = if initial_script_timed_out||navigation_started { -1i64 } else { 0i64 };
         let mut skip_pending_jobs = initial_script_timed_out||navigation_started;
         let mut network_response = String::new();
+        let mut interrupted_events=0usize;
         loop {
+            if action == -4 || recover && action != -1 {
+                let budget=if action == -4 {2200}else{1200};
+                deadline.store(clock.elapsed().as_millis() as usize + budget, Ordering::Relaxed);
+            }
             if action != -1 && let Err(failure) = dispatch.call::<_, ()>((action, clock.elapsed().as_secs_f64() * 1000., network_response.as_str())) {
                 let message = error(failure);
                 let timed_out = clock.elapsed().as_millis() as usize >= deadline.load(Ordering::Relaxed);
-                if !recover || action != 0 || !timed_out || !message.contains(JS_TIMEOUT_MESSAGE) {
+                if !recover || message.to_ascii_lowercase().contains("out of memory") {
                     return Err(if recover { format!("DOM event: {message}") } else { message });
                 }
+                if timed_out {interrupted_events+=1;if interrupted_events>=3{return Err(format!("DOM event: {message}"));}}
                 deadline.store(
                     clock.elapsed().as_millis() as usize + REMOTE_INITIAL_SNAPSHOT_BUDGET_MS,
                     Ordering::Relaxed,
                 );
+                if action==-3 {dispatch.call::<_,()>((-9,clock.elapsed().as_secs_f64()*1000.,"")).map_err(&error)?;}
                 dispatch.call::<_, ()>((-5, clock.elapsed().as_secs_f64() * 1000., format!("DOM event: {message}"))).map_err(&error)?;
                 skip_pending_jobs = true;
-            }
+            }else{interrupted_events=0;}
             network_response.clear();
             if !skip_pending_jobs {
                 for _ in 0..64 {
@@ -1008,7 +1033,7 @@ fn run_with_modules(
             }
             module_promises=pending;
             let now = clock.elapsed().as_secs_f64() * 1000.;
-            if recover && (initial_script_timed_out || navigation_started || action == 0) {
+            if recover {
                 deadline.store(
                     clock.elapsed().as_millis() as usize + REMOTE_INITIAL_SNAPSHOT_BUDGET_MS,
                     Ordering::Relaxed,
@@ -1017,7 +1042,7 @@ fn run_with_modules(
             let json: String = dispatch.call((-1, now, "")).map_err(|e|{let msg=error(e);if recover{format!("DOM snapshot: {msg}")}else{msg}})?;
             let delay: u32 = dispatch.call((-2, now, "")).map_err(&error)?;
             if json.len() > MAX_DOM_SNAPSHOT {
-                return Err("DOM больше 4 МиБ".into());
+                return Err("DOM больше 6 МиБ".into());
             }
             let Some(next) = exchange(&json, delay)? else {
                 break;
@@ -1416,6 +1441,19 @@ mod tests {
     }
 
     #[test]
+    fn remote_stalled_interval_does_not_stop_other_timers(){
+        let html=r#"<title>initial</title><script>setInterval(()=>{while(true){}},16);setTimeout(()=>document.title='recovered',35)</script>"#;
+        let mut frames=Vec::new();
+        run(html,"https://stalled-page.example/",&[],&Default::default(),&[],|json,_|{
+            frames.push(serde_json::from_str::<Snapshot>(json).unwrap());
+            if frames.len()==1{std::thread::sleep(std::time::Duration::from_millis(50));}
+            Ok((frames.len()<3).then_some(WorkerAction::Timer))
+        }).unwrap();
+        assert!(frames[1].logs.iter().any(|s|s.contains(JS_TIMEOUT_MESSAGE)));
+        assert_eq!(layout::from_dom("https://stalled-page.example/",&frames[2].root,|_|None).title,"recovered");
+    }
+
+    #[test]
     fn mutation_observer_receives_bounded_dom_changes() {
         let html = r#"<html><head><title>before</title></head><body><p id="target">one</p><script>
             const target = document.getElementById('target');
@@ -1565,6 +1603,27 @@ mod tests {
             }
         }
         assert!(title_done && text_done);
+    }
+    #[test]
+    fn framework_navigation_timing_character_data_and_message_channel() {
+        let mut s=session(r#"<title>waiting</title><div id="root"><span>Cat</span><em>!</em></div><script>
+          const root=document.getElementById('root'), node=root.firstChild.firstChild;
+          if(!(node instanceof CharacterData)||node.substringData(0,2)!=='Ca')throw Error('CharacterData');
+          node.insertData(3,'s'); const tail=node.splitText(3);
+          if(tail.data!=='s'||node.wholeText!=='Cats')throw Error('splitText');
+          const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT); const pieces=[];
+          for(let n=walker.nextNode();n;n=walker.nextNode())pieces.push(n.data);
+          if(pieces.join('')!=='Cats!')throw Error('TreeWalker');
+          if(!(root.compareDocumentPosition(tail)&Node.DOCUMENT_POSITION_CONTAINED_BY))throw Error('position');
+          if(performance.getEntriesByType('navigation').length!==1)throw Error('navigation timing');
+          performance.mark('start'); performance.measure('elapsed','start');
+          if(performance.getEntriesByName('elapsed')[0].duration<0)throw Error('performance');
+          const original={value:1}, channel=new MessageChannel();
+          channel.port1.onmessage=e=>{document.title=e.data.value===1?'channel OK':'invalid clone';channel.port1.close()};
+          channel.port2.postMessage(original); original.value=2;
+        </script>"#);
+        assert_eq!(frame(&mut s).unwrap().page.title,"waiting");
+        assert_eq!(frame(&mut s).unwrap().page.title,"channel OK");
     }
     #[test]
     fn timer_quota_and_microtask_quota() {

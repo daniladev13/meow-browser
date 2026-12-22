@@ -2,20 +2,15 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>What’s new in MeowBrowser 0.16.0</title>
+<title>What’s new in MeowBrowser 0.16.1</title>
 <style>
 body{margin:0;padding:clamp(24px,6vw,72px);background:#fffaf5;color:#26201c;font:16px/1.65 system-ui,sans-serif}main{max-width:900px;margin:auto;display:grid;gap:20px}h2{font-size:clamp(32px,5vw,48px);line-height:1.1;letter-spacing:-.04em;margin:0 0 12px}section{background:white;border:1px solid #eee2d5;border-radius:24px;padding:28px}h3{font-size:24px;margin:0 0 8px}p{margin:0;color:#655a51}@media(prefers-color-scheme:dark){body{background:#19181b;color:#f5f5f6}section{background:#242226;border-color:#403b40}p{color:#c3bec5}}
 </style>
-<main data-version="0.16.0">
-  <h2>What’s new in Build 16</h2>
-  <section><h3>Furry colors</h3><p>With the Furry theme enabled, Appearance shows a new “Furry color” setting: white (default), blue, green, red or yellow. The color applies to both the new-tab mascot and the pet.</p></section>
-  <section><h3>A cleaner pet</h3><p>The pet no longer has a white rectangle around it on websites such as YouTube: the page is cut out along the character’s outline only. The pet can be dragged only by grabbing the character itself, and clicks on its transparent area go to the page underneath.</p></section>
-  <section><h3>Pet size</h3><p>A new “Pet size” setting (small, medium, large) lets you choose how big the pet appears.</p></section>
-  <section><h3>Faster CatEngine page loading</h3><p>CatEngine now downloads a page’s stylesheets, scripts and images in parallel instead of one by one, reuses connections to the same CDN and sends a proper Accept header for page requests. Heavy pages such as YouTube become usable noticeably sooner and thumbnails appear as they arrive.</p></section>
-  <section><h3>More shortcuts and tab actions</h3><p>Ctrl+H opens history, Ctrl+Shift+O bookmarks, Ctrl+, settings and Ctrl+J downloads; Ctrl+Shift+K duplicates the tab. Alt+Enter in the address or search field opens the result in a new tab. The tab menu gains “Close other tabs” and “Close tabs to the right”, and closed tabs can be restored.</p></section>
-  <section><h3>CatEngine starts reliably</h3><p>In development builds a missing CatEngine companion is now built in the background with a clear message instead of a dead end, and the page cache is larger and keeps resources longer, so repeated visits to heavy sites are quicker.</p></section>
-  <section><h3>Custom page menu and find</h3><p>Web pages use a Meow-styled context menu to copy selected text and link addresses, open links and images in new tabs, search selected text and select all. Ctrl+F opens the built-in find bar instead of the system UI.</p></section>
-  <section><h3>Session and site data</h3><p>Tabs are restored after restart by default. CatEngine now keeps cookies and localStorage in the browser profile.</p></section>
-  <section><h3>Tab and installer fixes</h3><p>Closing the last tab now closes the browser, and closing the window no longer creates an extra tab. The installer defaults to the Program Files directory.</p></section>
+<main data-version="0.16.1">
+  <h2>What’s new in 0.16.1</h2>
+  <section><h3>Better JavaScript compatibility</h3><p>CatEngine now supports additional DOM, navigation timing and asynchronous messaging APIs. Large scripts have more room to load and stalled timers are handled more reliably.</p></section>
+  <section><h3>Images and video layout</h3><p>Support for CSS aspect-ratio, object-fit and object-position improves thumbnails, images and video player sizing.</p></section>
+  <section><h3>More reliable media</h3><p>Larger media fragments, faster binary processing and improved streaming to the media player make video handling more reliable.</p></section>
+  <section><h3>YouTube compatibility</h3><p>YouTube and Google sign-in can open in WebView when CatEngine is selected. The address bar shows which renderer is in use. You can turn the compatibility mode off in engine settings to try CatEngine, whose full YouTube support is still in development.</p></section>
 </main>
 </html>

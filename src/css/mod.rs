@@ -71,6 +71,8 @@ pub enum GridTrack {
     MinFraction(Length,f32),
     AutoRepeat(Length,f32,bool),
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
 #[derive(Clone, Debug, Default)]
 pub struct Style {
     pub fg: Option<Color32>,
@@ -93,6 +95,9 @@ pub struct Style {
     pub padding: f32,
     pub margin: f32,
     pub width: Option<f32>,
+    pub aspect_ratio: Option<f32>,
+    pub object_fit: Option<ObjectFit>,
+    pub object_position: Option<[f32;2]>,
     pub radius: f32,
     pub shadow: egui::epaint::Shadow,
     pub appearance_none: bool,
@@ -154,6 +159,9 @@ impl Style {
             padding: 0.,
             margin: 0.,
             width: None,
+            aspect_ratio: None,
+            object_fit: None,
+            object_position: None,
             radius: 0.,
             shadow: egui::epaint::Shadow::NONE,
             appearance_none:false,
@@ -629,6 +637,22 @@ impl Sheet {
         s.box_model.height=get("height").and_then(parse);
         s.box_model.min_height=get("min-height").and_then(parse);
         s.box_model.max_height=get("max-height").and_then(parse);
+        if let Some(value)=get("aspect-ratio"){
+            let value=value.trim().strip_prefix("auto").unwrap_or(value).trim();
+            let ratio=if let Some((width,height))=value.split_once('/'){
+                width.trim().parse::<f32>().ok().zip(height.trim().parse::<f32>().ok()).map(|(w,h)|w/h)
+            }else{value.parse::<f32>().ok()};
+            s.aspect_ratio=ratio.filter(|r|r.is_finite()&&*r>=0.01&&*r<=100.);
+        }
+        s.object_fit=match get("object-fit"){Some("fill")=>Some(ObjectFit::Fill),Some("contain")=>Some(ObjectFit::Contain),Some("cover")=>Some(ObjectFit::Cover),Some("none")=>Some(ObjectFit::None),Some("scale-down")=>Some(ObjectFit::ScaleDown),_=>None};
+        if let Some(value)=get("object-position"){
+            let mut position=[0.5,0.5];let mut axis=0;
+            for token in value.split_whitespace().take(2){match token{
+                "left"=>{position[0]=0.;axis=1},"right"=>{position[0]=1.;axis=1},"top"=>{position[1]=0.},"bottom"=>{position[1]=1.},
+                "center"=>{position[axis.min(1)]=0.5;axis+=1},
+                _=>if let Some(percent)=token.strip_suffix('%').and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()){position[axis.min(1)]=(percent/100.).clamp(0.,1.);axis+=1},
+            }}s.object_position=Some(position);
+        }
         if matches!(el.tag.as_str(),"html"|"body") {
             for value in [&mut s.box_model.height,&mut s.box_model.min_height,&mut s.box_model.max_height] {
                 if let Some(height)=value { if height.fraction!=0. { *height=Length{px:height.resolve(self.viewport.height),fraction:0.}; } }
